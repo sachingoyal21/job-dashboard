@@ -157,14 +157,23 @@ function draft_message(array $job, string $type): array
         . "\n\nRole: {$job['role']}\nCompany: {$job['company']}";
     if ($type === 'dm') {
         $user = $post . "\n\nWrite a LinkedIn message to the poster: max 70 words, greet them by first name, say which role, "
-            . "one relevant line about the candidate, offer to share the resume. Return ONLY JSON: {\"body\": \"...\"}";
+            . "one relevant line about the candidate, offer to share the resume. Return ONLY the message text, nothing before or after it.";
     } else {
         $user = $post . "\n\nWrite an application email: 90-130 words, greet the poster by first name if known, state the role, "
             . "2 short paragraphs on fit, say the resume is attached, sign off with name, phone and LinkedIn. "
             . "Subject format: \"Application – <role> – {$p['name']}\" (follow any subject format the post asks for instead). "
-            . "Return ONLY JSON: {\"subject\": \"...\", \"body\": \"...\"}";
+            . "Return ONLY this, with nothing before or after it:\nSubject: <subject line>\n\n<email body>";
     }
-    $out = extract_json(claude($system, $user, 1000), '{', '}');
-    if (!is_array($out) || empty($out['body'])) throw new RuntimeException('The AI did not return a draft. Try again.');
-    return ['subject' => (string) ($out['subject'] ?? ''), 'body' => (string) $out['body']];
+    $raw = claude($system, $user, 2000);
+    $text = trim(preg_replace('/^```\w*\s*|\s*```$/', '', trim($raw)));
+    $subject = '';
+    if ($type !== 'dm' && preg_match('/^\s*\**Subject:\**\s*(.+)\R+/i', $text, $m)) {
+        $subject = trim($m[1], " *\t");
+        $text = trim(substr($text, strlen($m[0])));
+    }
+    if ($text === '') {
+        @file_put_contents(cfg()['_dir'] . '/last-ai-error.txt', now() . ' empty draft; raw reply: ' . cut($raw, 500) . "\n");
+        throw new RuntimeException('The AI returned an empty draft. Try again.');
+    }
+    return ['subject' => $subject, 'body' => $text];
 }

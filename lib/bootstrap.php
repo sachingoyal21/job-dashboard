@@ -101,6 +101,15 @@ function require_login(): void
     }
 }
 
+// Dashboard login, or the extension token (used for maintenance checks).
+function require_login_or_token(): void
+{
+    $token = (string) ($_SERVER['HTTP_X_API_TOKEN'] ?? '');
+    $expected = (string) (cfg()['api_token'] ?? '');
+    if ($token !== '' && $expected !== '' && hash_equals($expected, $token)) return;
+    require_login();
+}
+
 function arr($v): array
 {
     if (is_string($v)) $v = json_decode($v, true);

@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 require_once __DIR__ . '/../lib/bootstrap.php';
-require_login();
+require_login_or_token();
 
 $rows = db()->query('SELECT * FROM jobs WHERE ai_done <> 1 OR is_job = 1 ORDER BY captured_at DESC LIMIT 2000')->fetchAll();
 $out = [];
