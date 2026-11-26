@@ -149,8 +149,9 @@ function render() {
   const waiting = jobs.filter((j) => j.ai_done === 0).length;
   const count = (t) => scored.filter((j) => j.tag === t).length;
   $('stats').textContent = `${scored.length} jobs · ${count('best_fit')} best · ${count('close_fit')} close · ${count('maybe_fit')} maybe` + (waiting ? ` · ${waiting} waiting for AI` : '');
-  $('btnScore').disabled = !waiting;
-  $('btnScore').textContent = waiting ? `Score ${waiting} new posts` : 'All posts scored';
+  const failed = jobs.filter((j) => j.ai_done === -1).length;
+  $('btnScore').disabled = !waiting && !failed;
+  $('btnScore').textContent = waiting ? `Score ${waiting} new posts` : failed ? `Retry ${failed} unread posts` : 'All posts scored';
 }
 
 async function load() {
@@ -163,6 +164,7 @@ async function load() {
 async function scoreAll() {
   $('btnScore').disabled = true;
   try {
+    if (jobs.some((j) => j.ai_done === -1)) { await api('score.php', { retry: true }); await load(); }
     for (let i = 0; i < 60; i++) {
       const before = jobs.filter((j) => j.ai_done === 0).length;
       if (!before) break;
@@ -170,6 +172,7 @@ async function scoreAll() {
       const r = await api('score.php', {});
       await load();
       if (r.error) throw new Error(r.error);
+      if (!r.scored) break;
       if (!r.scored && !r.remaining) break;
     }
     $('msg').textContent = 'Scoring finished.';

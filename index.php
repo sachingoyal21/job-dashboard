@@ -83,7 +83,7 @@ $in = !empty($_SESSION['ok']);
     <button id="dlgGo" class="primary"></button>
   </div>
 </dialog>
-<script src="assets/app.js?v=1"></script>
+<script src="assets/app.js?v=2"></script>
 <?php endif; ?>
 </body>
 </html>

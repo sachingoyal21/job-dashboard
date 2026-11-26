@@ -105,6 +105,11 @@ function score_batch(int $limit = 8): array
     } catch (Throwable $e) {
         $error = $e->getMessage();
     }
+    if ($error !== null) {
+        // The AI call itself failed (key, model, network): leave the posts untouched so they are retried.
+        @file_put_contents(cfg()['_dir'] . '/last-ai-error.txt', now() . ' ' . $error . "\n");
+        return ['scored' => 0, 'remaining' => pending_count(), 'error' => $error];
+    }
 
     $upd = $pdo->prepare('UPDATE jobs SET ai_done = 1, is_job = ?, role = ?, company = ?, title_match = ?, exp_min = ?, exp_max = ?,
         location_text = ?, location_class = ?, work_mode = ?, working_days = ?, apply_methods = ?, apply_email = ?, apply_link = ?,
