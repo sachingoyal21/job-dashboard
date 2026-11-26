@@ -1,0 +1,6 @@
+Options -Indexes
+<IfModule mod_rewrite.c>
+RewriteEngine On
+RewriteRule ^(lib|cron)/ - [F,L]
+RewriteRule (^|/)(config\.php|local-secrets\.php|README\.md|\.git) - [F,L]
+</IfModule>
