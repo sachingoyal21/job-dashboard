@@ -26,15 +26,26 @@ $st = $pdo->prepare("SELECT $cols FROM jobs2 WHERE user_id = ? AND dup_of IS NUL
 $st->execute([$user['id']]);
 $out = [];
 foreach ($st->fetchAll() as $r) {
+    // Strict freshness rule: a job published too long ago is not shown, unless you already acted on it.
+    if ($r['status'] === 'new' && too_old($r['posted_ago'], $r['captured_at'], $user['prefs'])) continue;
     foreach (['apply_methods', 'reasons', 'strengths', 'gaps'] as $k) $r[$k] = arr($r[$k]);
     foreach (['ai_done', 'has_draft', 'has_dm', 'has_points'] as $k) $r[$k] = (int) $r[$k];
     foreach (['exp_min', 'exp_max'] as $k) $r[$k] = $r[$k] === null ? null : (float) $r[$k];
     $r['match_score'] = $r['match_score'] === null ? null : (int) $r['match_score'];
     $out[] = $r;
 }
-$c = $pdo->prepare("SELECT COALESCE(tag, 'none') AS t, COUNT(*) AS n FROM jobs2 WHERE user_id = ? AND ai_done = 1 AND is_job = 1 AND dup_of IS NULL GROUP BY tag");
+$c = $pdo->prepare("SELECT tag, status, posted_ago, captured_at FROM jobs2 WHERE user_id = ? AND ai_done = 1 AND is_job = 1 AND dup_of IS NULL");
 $c->execute([$user['id']]);
 $counts = [];
-foreach ($c->fetchAll() as $row) $counts[$row['t']] = (int) $row['n'];
+$hiddenOld = 0;
+foreach ($c->fetchAll() as $row) {
+    if ($row['status'] === 'new' && too_old($row['posted_ago'], $row['captured_at'], $user['prefs'])) {
+        if (in_array($row['tag'], ['best_fit', 'close_fit', 'maybe_fit'], true)) $hiddenOld++;
+        continue;
+    }
+    $t = $row['tag'] ?? 'none';
+    $counts[$t] = ($counts[$t] ?? 0) + 1;
+}
 json_out(['jobs' => $out, 'counts' => $counts, 'pending' => pending_count($user['id']), 'ai_ready' => ai_ready(),
-    'over_cap' => over_cap($user), 'all' => $all]);
+    'over_cap' => over_cap($user), 'all' => $all,
+    'hidden_old' => $hiddenOld, 'max_age_days' => (float) ($user['prefs']['max_age_days'] ?? 5)]);

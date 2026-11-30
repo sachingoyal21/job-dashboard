@@ -174,7 +174,9 @@ function score_system(array $user): string
         . "50-79 = solid overlap with real gaps; under 50 = a different function or most requirements unmet. For a thin post, score on what is stated.\n"
         . "strengths (up to 3 short phrases: resume evidence that fits this job), gaps (up to 3 short phrases: what the job asks that the resume lacks),\n"
         . "summary (one sentence, max 25 words, about the job itself: what the role does and for whom. Do not mention the candidate in it).\n"
-        . "In strengths and gaps write \"the candidate\" or no subject at all; never he or she.";
+        . "In strengths and gaps write \"the candidate\" or no subject at all; never he or she.\n"
+        . "A post that begins with NAUKRI LISTING is a job-board listing: is_job is true, apply_methods is [\"link\"] with its Apply link as apply_link, "
+        . "and jd_detail is \"full\" when it gives a title, experience and skills.";
 }
 
 function score_user_msg(array $rows): string

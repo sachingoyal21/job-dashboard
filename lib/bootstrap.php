@@ -37,7 +37,42 @@ function default_prefs(): array
         'locations_preferred' => [], 'locations_ok' => [], 'remote_ok' => true, 'country' => 'India',
         'exp_min' => 0, 'exp_max' => 40, 'reject_six_day' => false, 'min_match' => 50,
         'searches' => [], 'watchlist' => [], 'feed_minutes' => 10, 'search_minutes' => 20, 'web_search' => true,
+        'max_age_days' => 5, 'naukri_searches' => [], 'naukri_pages' => 3, 'naukri_experience' => null,
     ];
+}
+
+// ---------- Job age ----------
+/**
+ * When a job was published, as a Unix time, from the "posted" text a source gave ("3d", "2 weeks ago",
+ * "27 Nov", "2026-08-09") and the time we collected it. With no usable text, the collection time stands in.
+ */
+function published_ts(?string $posted, ?string $capturedAt): int
+{
+    $cap = strtotime((string) $capturedAt . ' UTC') ?: time();
+    $p = strtolower(trim((string) $posted));
+    if ($p === '' || str_starts_with($p, 'unknown')) return $cap;
+    if (preg_match('~just now|today|few hours|moments?~', $p)) return $cap;
+    if (str_contains($p, 'yesterday')) return $cap - 86400;
+    if (preg_match('~^(\d+)\s*\+?\s*(mo|month|min|m|hr|hour|h|day|d|week|wk|w|year|yr|y)s?\b(\s*ago)?~', $p, $m)) {
+        $unit = ['mo' => 2592000, 'month' => 2592000, 'min' => 60, 'm' => 60, 'hr' => 3600, 'hour' => 3600, 'h' => 3600, 'day' => 86400, 'd' => 86400,
+            'week' => 604800, 'wk' => 604800, 'w' => 604800, 'year' => 31536000, 'yr' => 31536000, 'y' => 31536000][$m[2]];
+        return $cap - (int) $m[1] * $unit;
+    }
+    // "27 Nov" with no year: the most recent such date before we collected it.
+    if (preg_match('~^(\d{1,2})\s+([a-z]{3,9})\.?$~', $p, $m)) {
+        $t = strtotime("$m[1] $m[2] " . gmdate('Y', $cap) . ' UTC');
+        if ($t && $t > $cap + 2 * 86400) $t = strtotime("$m[1] $m[2] " . (gmdate('Y', $cap) - 1) . ' UTC');
+        return $t ? min($cap, $t + 86399) : $cap; // a bare date counts to the end of that day
+    }
+    $t = strtotime(str_replace('.', '', $p) . ' UTC');
+    return $t && $t <= $cap + 2 * 86400 ? min($cap, $t + 86399) : $cap;
+}
+
+/** True when the job was published more than the user's limit of days ago. */
+function too_old(?string $posted, ?string $capturedAt, array $prefs): bool
+{
+    $days = (float) ($prefs['max_age_days'] ?? 5);
+    return $days > 0 && time() - published_ts($posted, $capturedAt) > $days * 86400;
 }
 
 // ---------- Database ----------

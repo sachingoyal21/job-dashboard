@@ -42,6 +42,7 @@ function html_to_text(string $html): string
 
 function add_job(array $user, string $key, string $source, array $j): bool
 {
+    if (too_old((string) ($j['posted'] ?? ''), now(), $user['prefs'])) return false; // freshness rule
     $id = sha1($user['id'] . '|' . $key);
     $pdo = db();
     $has = $pdo->prepare('SELECT 1 FROM jobs2 WHERE id = ?');

@@ -3,8 +3,9 @@ const TABS = [['all', 'All jobs'], ['mail', 'Mail apply'], ['dm', 'LinkedIn DM']
 const TAGS = { best_fit: 'Best fit', close_fit: 'Close fit', maybe_fit: 'Maybe fit', not_fit: 'Not a fit' };
 const TAG_ORDER = { best_fit: 0, close_fit: 1, maybe_fit: 2, not_fit: 3 };
 const STATUSES = { new: 'New', to_apply: 'To apply', applied: 'Applied', followed_up: 'Followed up', interview: 'Interview', offer: 'Offer', rejected: 'Rejected', skipped: 'Skipped' };
-const SOURCES = { feed: 'LinkedIn feed', search: 'LinkedIn search', web: 'Web search', careers: 'Company page', target: 'Target company' };
+const SOURCES = { feed: 'LinkedIn feed', search: 'LinkedIn search', web: 'Web search', careers: 'Company page', target: 'Target company', naukri: 'Naukri' };
 const OPEN = ['new', 'to_apply'];
+let hiddenOld = 0, maxAge = 5;
 let jobs = [], counts = {}, pending = 0, loadedAll = false, me = null, scoring = false;
 let tab = localStorage.getItem('tab2') || 'all';
 
@@ -142,7 +143,7 @@ function detail(j) {
   d.append(el('details', { class: 'full', ontoggle: (e) => { if (e.target.open) showText(j, pre); } }, el('summary', {}, 'Read the full post'), pre));
   const a = el('div', { class: 'actions' });
   if (scored) a.append(el('button', { onclick: () => { j._wantPoints = true; render(); } }, 'Tailor resume points'));
-  const jobLink = link(j.url, ['web', 'careers', 'target'].includes(j.source) ? 'Open job page' : 'Open post') || link(j.author_url, 'Poster profile');
+  const jobLink = link(j.url, ['web', 'careers', 'target', 'naukri'].includes(j.source) ? 'Open job page' : 'Open post') || link(j.author_url, 'Poster profile');
   if (jobLink) a.append(jobLink);
   if (OPEN.includes(j.status)) a.append(el('button', { onclick: () => setStatus(j, 'applied') }, 'Mark applied'), el('button', { onclick: () => setStatus(j, 'skipped') }, 'Skip'));
   a.append(el('input', { class: 'notes', type: 'text', name: 'job-note', autocomplete: 'off', placeholder: 'Add a note', value: j.notes || '', 'aria-label': 'Notes',
@@ -203,14 +204,14 @@ function render() {
     list.append(el('div', { class: 'listbox' }, rows.slice(0, 200).map(row)));
   }
   const c = (t) => counts[t] || 0;
-  $('stats').textContent = `${c('best_fit')} best fit · ${c('close_fit')} close · ${c('maybe_fit')} maybe · ${c('not_fit')} not a fit` + (pending ? ` · AI is reading ${pending}` : '');
+  $('stats').textContent = `${c('best_fit')} best fit · ${c('close_fit')} close · ${c('maybe_fit')} maybe · ${c('not_fit')} not a fit` + (pending ? ` · AI is reading ${pending}` : '') + (hiddenOld ? ` · ${hiddenOld} older than ${maxAge} days hidden` : '');
   $('navJobs').textContent = String(c('best_fit') + c('close_fit') + c('maybe_fit'));
 }
 
 async function load() {
   const wantAll = ['not_fit', 'all'].includes($('fTag').value);
   const d = await api('jobs.php' + (wantAll ? '?all=1' : ''));
-  jobs = d.jobs; counts = d.counts; pending = d.pending; loadedAll = d.all;
+  jobs = d.jobs; counts = d.counts; pending = d.pending; loadedAll = d.all; hiddenOld = d.hidden_old || 0; maxAge = d.max_age_days ?? 5;
   render();
   if (pending && d.ai_ready && !d.over_cap) scoreLoop();
   if (d.over_cap) $('msg').textContent = 'Your monthly AI limit is used up. It resets on the 1st.';
@@ -225,7 +226,7 @@ async function scoreLoop() {
       const r = await api('score.php', {});
       if (r.error) { $('msg').textContent = 'AI reading stopped: ' + r.error; break; }
       const d = await api('jobs.php' + (loadedAll ? '?all=1' : ''));
-      jobs = d.jobs; counts = d.counts; pending = d.pending;
+      jobs = d.jobs; counts = d.counts; pending = d.pending; hiddenOld = d.hidden_old || 0;
       render();
       if (!r.scored) break;
     }
@@ -319,6 +320,9 @@ async function renderSettings() {
     expMin: el('input', { type: 'number', min: 0, max: 50, step: 0.5, value: p.exp_min }), expMax: el('input', { type: 'number', min: 0, max: 50, step: 0.5, value: p.exp_max }),
     minMatch: el('input', { type: 'number', min: 0, max: 100, value: p.min_match }),
     searches: el('textarea', { rows: 5 }, p.searches.join('\n')), watch: el('textarea', { rows: 5, placeholder: 'Press "Suggest companies for my profile", or add lines like greenhouse:companyslug Company name' }, p.watchlist.join('\n')),
+    maxAge: el('input', { type: 'number', min: 0, max: 90, value: p.max_age_days ?? 5 }),
+    nkSearches: el('textarea', { rows: 5, placeholder: 'Product Manager | Gurugram' }, (p.naukri_searches || []).join('\n')),
+    nkPages: el('input', { type: 'number', min: 1, max: 5, value: p.naukri_pages ?? 3 }), nkExp: el('input', { type: 'number', min: 0, max: 40, value: p.naukri_experience ?? '' }),
     feedMin: el('input', { type: 'number', min: 0, max: 30, value: p.feed_minutes }), searchMin: el('input', { type: 'number', min: 0, max: 30, value: p.search_minutes })
   };
   const msg = el('span', { class: 'muted' });
@@ -326,7 +330,8 @@ async function renderSettings() {
     name: f.name.value, resume_text: f.resume.value,
     profile: { summary: f.summary.value, phone: f.phone.value, email: f.email.value, linkedin: f.linkedin.value },
     prefs: { locations_preferred: f.pref.value, locations_ok: f.ok.value, country: f.country.value, remote_ok: f.remote.checked, reject_six_day: f.six.checked, web_search: f.web.checked,
-      exp_min: f.expMin.value, exp_max: f.expMax.value, min_match: f.minMatch.value, searches: f.searches.value, watchlist: f.watch.value, feed_minutes: f.feedMin.value, search_minutes: f.searchMin.value }
+      exp_min: f.expMin.value, exp_max: f.expMax.value, min_match: f.minMatch.value, searches: f.searches.value, watchlist: f.watch.value, feed_minutes: f.feedMin.value, search_minutes: f.searchMin.value,
+      max_age_days: f.maxAge.value, naukri_searches: f.nkSearches.value, naukri_pages: f.nkPages.value, naukri_experience: f.nkExp.value }
   });
   const save = async (rescore) => {
     msg.textContent = 'Saving…';
@@ -410,10 +415,13 @@ async function renderSettings() {
       el('label', { class: 'check' }, f.remote, ' Remote jobs are fine'),
       el('label', { class: 'check' }, f.six, ' Reject 6-day work weeks'),
       el('div', { class: 'three' }, field('Reject jobs asking less than (years)', f.expMin), field('Reject jobs asking more than (years)', f.expMax), field('Minimum match %', f.minMatch)),
+      el('div', { class: 'three' }, field('Hide jobs published more than (days) ago', f.maxAge, 'Strict. Older jobs are not kept or shown, unless you already marked them. 0 turns this off.'), el('span', {}), el('span', {})),
       el('p', { class: 'muted' }, 'Jobs in any other city are rejected. A job passes experience unless its maximum is below your lower number or its minimum is above your upper number.')),
-    el('div', { class: 'panel', id: 'p-sources' }, el('h2', {}, 'Job sources'), el('p', {}, 'LinkedIn searches, the web search and company career boards. Nothing runs by itself: each source runs when you press its button.'),
+    el('div', { class: 'panel', id: 'p-sources' }, el('h2', {}, 'Job sources'), el('p', {}, 'LinkedIn and Naukri searches, the web search and company career boards. Nothing runs by itself: each source runs when you press its button.'),
       field('LinkedIn searches', f.searches, 'One per line, up to 6. The extension scrolls your feed first, then these.'),
       el('div', { class: 'three' }, field('Feed minutes', f.feedMin), field('Search minutes (total)', f.searchMin), el('span', {})),
+      field('Naukri searches', f.nkSearches, 'One per line as: job title | city. Use "remote" as the city for work-from-home jobs. The extension reads these when you press Start Naukri.'),
+      el('div', { class: 'three' }, field('Naukri pages per search', f.nkPages, '20 jobs a page.'), field('Your experience for Naukri (years)', f.nkExp, 'Naukri shows jobs whose range includes this.'), el('span', {})),
       el('label', { class: 'check' }, f.web, ' Include the AI web search when I press "Search the web"'),
       field('Company watchlist', f.watch, 'Checked for new roles in your locations when you press "Search the web". One per line: greenhouse:slug Name, lever:slug Name or ashby:slug Name.'),
       el('div', { class: 'actions' }, el('button', { onclick: suggest }, 'Suggest companies for my profile'))),

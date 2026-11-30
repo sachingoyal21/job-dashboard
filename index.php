@@ -102,6 +102,7 @@ $name = $me ? ($me['name'] ?: $me['username']) : '';
           <option value="web">Web search</option>
           <option value="careers">Company pages</option>
           <option value="target">Target companies</option>
+          <option value="naukri">Naukri</option>
         </select>
         <span id="msg"></span>
       </div>
@@ -129,7 +130,7 @@ $name = $me ? ($me['name'] ?: $me['username']) : '';
   </div>
 </dialog>
 <div id="toast" role="status"></div>
-<script src="assets/app.js?v=10"></script>
+<script src="assets/app.js?v=11"></script>
 </body>
 <?php endif; ?>
 </html>

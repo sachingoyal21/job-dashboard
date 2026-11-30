@@ -148,9 +148,11 @@ if ($action === 'accept_risk') {
     if (array_key_exists('locations_preferred', $in)) $prefs['locations_preferred'] = str_list($in['locations_preferred'], 10, 60);
     if (array_key_exists('locations_ok', $in)) $prefs['locations_ok'] = str_list($in['locations_ok'], 15, 60);
     if (array_key_exists('searches', $in)) $prefs['searches'] = str_list($in['searches'], 6, 80);
+    if (array_key_exists('naukri_searches', $in)) $prefs['naukri_searches'] = str_list($in['naukri_searches'], 12, 80);
+    if (array_key_exists('naukri_experience', $in)) $prefs['naukri_experience'] = is_numeric($in['naukri_experience']) ? max(0, min(40, (int) $in['naukri_experience'])) : null;
     if (array_key_exists('watchlist', $in)) $prefs['watchlist'] = parse_watchlist($in['watchlist']);
     foreach (['remote_ok', 'reject_six_day', 'web_search'] as $k) if (array_key_exists($k, $in)) $prefs[$k] = !empty($in[$k]);
-    foreach (['exp_min' => [0, 50], 'exp_max' => [0, 50], 'min_match' => [0, 100], 'feed_minutes' => [0, 30], 'search_minutes' => [0, 30]] as $k => [$lo, $hi]) {
+    foreach (['exp_min' => [0, 50], 'exp_max' => [0, 50], 'min_match' => [0, 100], 'feed_minutes' => [0, 30], 'search_minutes' => [0, 30], 'max_age_days' => [0, 90], 'naukri_pages' => [1, 5]] as $k => [$lo, $hi]) {
         if (isset($in[$k]) && is_numeric($in[$k])) $prefs[$k] = max($lo, min($hi, (float) $in[$k]));
     }
     if (isset($in['country'])) $prefs['country'] = cut(trim((string) $in['country']), 60) ?: 'India';

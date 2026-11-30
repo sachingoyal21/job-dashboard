@@ -25,9 +25,12 @@ $upd = $pdo->prepare('UPDATE jobs2 SET post_text = ?, emails = ?, phones = ?, li
 $added = 0;
 $updated = 0;
 $dupes = 0;
+$tooOld = 0;
 $url = fn($u) => is_string($u) && preg_match('~^https?://~i', $u) ? cut($u, 2000) : '';
 foreach ($jobs as $j) {
     if (!is_array($j) || empty($j['id']) || !is_string($j['id']) || empty($j['text']) || !is_string($j['text'])) continue;
+    // Freshness rule: a post that says it was published too long ago is not kept at all.
+    if (too_old((string) ($j['postedAgo'] ?? ''), now(), $user['prefs'])) { $tooOld++; continue; }
     $postId = cut($j['id'], 190);
     $id = sha1($user['id'] . '|' . $postId);
     $text = cut($j['text'], 12000);
@@ -54,7 +57,7 @@ foreach ($jobs as $j) {
         $ins->execute([
             $id, $user['id'], $postId, $url($j['url'] ?? ''), cut((string) ($j['author'] ?? ''), 250), cut((string) ($j['headline'] ?? ''), 500),
             $url($j['authorUrl'] ?? ''), cut((string) ($j['postedAgo'] ?? ''), 40), $text, cut((string) ($j['cardText'] ?? ''), 2000),
-            $lists['emails'], $lists['phones'], $lists['links'], $lists['jobLinks'], ($j['source'] ?? '') === 'search' ? 'search' : 'feed',
+            $lists['emails'], $lists['phones'], $lists['links'], $lists['jobLinks'], in_array($j['source'] ?? '', ['search', 'naukri'], true) ? $j['source'] : 'feed',
             (int) ($j['jobScore'] ?? 0), now(), now(), $fp,
         ]);
         $added++;
