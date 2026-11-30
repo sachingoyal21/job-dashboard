@@ -602,6 +602,88 @@ async function renderTargets() {
   drawRuns();
 }
 
+// ---------- Insights ----------
+function hbar(label, n, max, text, soft) {
+  return el('div', { class: 'hb' }, el('span', {}, label), el('div', { class: 'track' }, el('i', { class: soft ? 'soft' : '', style: `width:${max ? Math.max(n ? 2 : 0, Math.round((n / max) * 100)) : 0}%` })), el('span', { class: 'val' }, text ?? String(n)));
+}
+const pct = (a, b) => (b ? Math.round((a / b) * 100) + '%' : '–');
+const KINDS = { score: 'Matching jobs', draft: 'Writing drafts', lookup: 'Company lookups', websearch: 'Web and company search', watchlist: 'Company suggestions', tailor: 'Resume points', extract: 'Reading resumes', profile: 'Building profiles' };
+
+async function renderInsights() {
+  const root = $('v-insights');
+  if (!root.childElementCount) root.textContent = 'Loading…';
+  const d = await api('stats.php');
+  const f = d.funnel, openFit = d.open.best_fit + d.open.close_fit + d.open.maybe_fit;
+  const card = (title, sub, ...kids) => el('div', { class: 'card' }, el('h2', {}, title), el('p', {}, sub), ...kids);
+
+  // What deserves attention, worked out from the numbers below.
+  const todo = [];
+  if (d.open.best_fit) todo.push(`${d.open.best_fit} best-fit job${d.open.best_fit === 1 ? ' is' : 's are'} waiting for you to apply.`);
+  if (d.expiring) todo.push(`${d.expiring} open job${d.expiring === 1 ? '' : 's'} will pass the ${d.max_age_days}-day limit within a day and drop off the list.`);
+  if (d.follow_up) todo.push(`${d.follow_up} application${d.follow_up === 1 ? '' : 's'} sent over a week ago with no update. Worth a follow-up.`);
+  if (f.fit && !f.applied) todo.push('You have fit jobs but no applications marked yet.');
+  else if (f.fit) todo.push(`You have applied to ${f.applied} of ${f.fit} fit jobs (${pct(f.applied, f.fit)}).`);
+  const rej = Object.entries(d.reject).filter(([k]) => k !== 'Not a job opening').sort((a, b) => b[1] - a[1]);
+  const rejTotal = rej.reduce((n, [, v]) => n + v, 0);
+  if (rej.length && rejTotal) todo.push(`Most real jobs are rejected for: ${rej[0][0].toLowerCase()} (${pct(rej[0][1], rejTotal)} of rejections).`);
+  const src = Object.entries(d.by_source).filter(([k, v]) => v.jobs >= 10 && ['feed', 'search', 'naukri'].includes(k)).sort((a, b) => b[1].fit / b[1].jobs - a[1].fit / a[1].jobs);
+  if (src.length > 1) todo.push(`Of the sources you collect yourself, ${SOURCES[src[0][0]] || src[0][0]} gives the best share of fit jobs (${pct(src[0][1].fit, src[0][1].jobs)}); ${SOURCES[src[src.length - 1][0]] || src[src.length - 1][0]} the lowest (${pct(src[src.length - 1][1].fit, src[src.length - 1][1].jobs)}).`);
+  const gaps = Object.entries(d.gaps);
+  if (gaps.length && gaps[0][1] >= 5) todo.push(`The skill or domain named most often as a gap in your fit jobs: ${gaps.slice(0, 3).map(([w]) => w).join(', ')}.`);
+  if (d.cap_usd !== null && d.month_cost > d.cap_usd * 0.8) todo.push(`AI spend is at $${d.month_cost.toFixed(2)} of your $${d.cap_usd.toFixed(0)} monthly cap.`);
+
+  const dayKeys = Object.keys(d.days), dayMax = Math.max(1, ...dayKeys.map((k) => d.days[k].collected));
+  const srcRows = Object.entries(d.by_source).sort((a, b) => b[1].fit - a[1].fit);
+  const rejMax = Math.max(1, ...Object.values(d.reject));
+  const applyMax = Math.max(1, ...Object.values(d.apply));
+  const coMax = Math.max(1, ...Object.values(d.companies));
+  const useMax = Math.max(0.01, ...d.usage.map((u) => u.cost));
+
+  root.textContent = '';
+  root.append(
+    pageHead('Insights', 'Where your jobs come from, what fits, and what to act on. Counts cover everything collected so far.'),
+    el('div', { class: 'stats' },
+      el('div', { class: 'stat' }, el('b', {}, String(openFit)), el('span', {}, 'open fit jobs to act on')),
+      el('div', { class: 'stat' }, el('b', {}, String(f.applied)), el('span', {}, 'applications sent')),
+      el('div', { class: 'stat' }, el('b', {}, String(f.interview)), el('span', {}, 'reached interview')),
+      el('div', { class: 'stat' }, el('b', {}, '$' + d.month_cost.toFixed(2)), el('span', {}, 'AI spend this month' + (d.cost_per_fit !== null ? ` · $${d.cost_per_fit.toFixed(2)} per fit job` : '')))),
+    el('div', { class: 'card', style: 'margin-bottom:16px' }, el('h2', {}, 'Worth knowing now'), el('p', {}, 'Worked out from the numbers on this page.'),
+      todo.length ? el('ul', { class: 'todo' }, todo.map((t) => el('li', {}, t))) : el('span', { class: 'muted' }, 'Nothing needs attention yet. Collect some jobs first.')),
+    el('div', { class: 'grid2' },
+      card('From collected to applied', 'How many posts survive each step.',
+        hbar('Posts collected', f.collected, f.collected),
+        hbar('Real job openings', f.jobs, f.collected, `${f.jobs} · ${pct(f.jobs, f.collected)}`),
+        hbar('Fit your rules', f.fit, f.collected, `${f.fit} · ${pct(f.fit, f.jobs)} of jobs`),
+        hbar('Applied', f.applied, f.collected, `${f.applied} · ${pct(f.applied, f.fit)} of fit`),
+        hbar('Interview', f.interview, f.collected, `${f.interview} · ${pct(f.interview, f.applied)} of applied`),
+        hbar('Offer', f.offer, f.collected)),
+      card('Last 14 days', 'Posts collected each day, and how many of them fit.',
+        el('div', { class: 'cols' }, dayKeys.map((k) => { const v = d.days[k]; return el('div', { class: 'col', title: `${k}: ${v.collected} collected, ${v.fit} fit` },
+          el('div', { class: 'b', style: `height:${Math.round((v.collected / dayMax) * 100)}%` }, el('i', { style: `height:${v.collected ? Math.round((v.fit / v.collected) * 100) : 0}%` })), el('span', {}, k.slice(8))); })),
+        el('div', { class: 'legend' }, el('span', {}, el('i', { style: 'background:#d1d5db' }), 'Collected'), el('span', {}, el('i', { style: 'background:#111827' }), 'Fit')))),
+    el('div', { class: 'card', style: 'margin-bottom:16px' }, el('h2', {}, 'Sources compared'), el('p', {}, 'Which source is worth your time. Fit rate is fit jobs out of real job openings.'),
+      el('div', { class: 'tablebox' }, el('table', {}, el('tr', {}, ['Source', 'Collected', 'Real jobs', 'Fit', 'Fit rate', 'Applied'].map((h) => el('th', {}, h))),
+        srcRows.map(([k, v]) => el('tr', {}, el('td', { class: 'name' }, SOURCES[k] || k), el('td', {}, String(v.collected)), el('td', {}, String(v.jobs)), el('td', {}, String(v.fit)), el('td', {}, pct(v.fit, v.jobs)), el('td', {}, String(v.applied))))))),
+    el('div', { class: 'grid2' },
+      card('Why jobs are rejected', 'Counts of posts the rules turned down.', Object.entries(d.reject).sort((a, b) => b[1] - a[1]).map(([k, v]) => hbar(k, v, rejMax, String(v), k === 'Not a job opening'))),
+      card('Gaps that keep coming up', 'Skills and domains your open fit jobs ask for that the AI could not find in your resume, by number of jobs.',
+        gaps.length ? el('div', { class: 'chips' }, gaps.map(([w, n]) => el('span', { class: 'chip' }, `${w} · ${n}`))) : el('span', { class: 'muted' }, 'Not enough fit jobs yet.'),
+        d.median_score !== null ? el('p', { class: 'muted small', style: 'margin-top:12px' }, `Median match score of your fit jobs: ${d.median_score}%.`) : null)),
+    el('div', { class: 'grid2' },
+      card('Open fit jobs', `What is on your list right now. ${d.hidden_old} older than ${d.max_age_days} days are hidden.`,
+        hbar('Best fit', d.open.best_fit, Math.max(1, openFit)), hbar('Close fit', d.open.close_fit, Math.max(1, openFit)), hbar('Maybe fit', d.open.maybe_fit, Math.max(1, openFit)),
+        el('p', { class: 'muted small', style: 'margin:10px 0 4px' }, 'How you would apply'),
+        hbar('Apply link or form', d.apply.link, applyMax, null, true), hbar('Email', d.apply.email, applyMax, null, true), hbar('LinkedIn message', d.apply.dm, applyMax, null, true), hbar('Unclear', d.apply.unclear, applyMax, null, true)),
+      card('Companies with the most open fit jobs', 'Where several roles fit, one good application can go further.',
+        Object.keys(d.companies).length ? Object.entries(d.companies).map(([k, v]) => hbar(k, v, coMax)) : el('span', { class: 'muted' }, 'No open fit jobs yet.'))),
+    el('div', { class: 'grid2' },
+      card('Target companies', `${d.targets.checked} of ${d.targets.total} checked.`,
+        hbar('Hire your kind of role here', d.targets.hires, Math.max(1, d.targets.total)), hbar('Had an opening', d.targets.with_jobs, Math.max(1, d.targets.total)),
+        hbar('Rated safe', d.targets.chance.safe, Math.max(1, d.targets.total), null, true), hbar('Rated match', d.targets.chance.match, Math.max(1, d.targets.total), null, true), hbar('Rated reach', d.targets.chance.reach, Math.max(1, d.targets.total), null, true)),
+      card('AI spend this month', d.cap_usd === null ? 'No monthly cap on this account.' : `Cap $${d.cap_usd.toFixed(0)}.`,
+        d.usage.length ? d.usage.map((u) => hbar(KINDS[u.kind] || u.kind, u.cost, useMax, `$${u.cost.toFixed(2)} · ${u.calls} calls`)) : el('span', { class: 'muted' }, 'No AI use yet this month.'))));
+}
+
 // ---------- Admin ----------
 async function renderAdmin() {
   const root = $('v-admin');
@@ -630,11 +712,12 @@ async function renderAdmin() {
 
 // ---------- Routing ----------
 function route() {
-  const v = ['settings', 'admin', 'targets'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'jobs';
-  for (const name of ['jobs', 'targets', 'settings', 'admin']) $('v-' + name).hidden = name !== v;
+  const v = ['settings', 'admin', 'targets', 'insights'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'jobs';
+  for (const name of ['jobs', 'targets', 'insights', 'settings', 'admin']) $('v-' + name).hidden = name !== v;
   document.querySelectorAll('#views a').forEach((a) => a.classList.toggle('on', a.getAttribute('href') === '#' + v));
   if (v === 'settings') renderSettings().catch((e) => { $('v-settings').textContent = e.message; });
   else if (v === 'admin') renderAdmin().catch((e) => { $('v-admin').textContent = e.message; });
+  else if (v === 'insights') renderInsights().catch((e) => { $('v-insights').textContent = e.message; });
   else if (v === 'targets') renderTargets().catch((e) => { $('v-targets').textContent = e.message; });
   else load().catch((e) => { $('msg').textContent = e.message; });
 }

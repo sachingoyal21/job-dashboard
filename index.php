@@ -35,7 +35,7 @@ $name = $me ? ($me['name'] ?: $me['username']) : '';
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <title>Job dashboard</title>
-<link rel="stylesheet" href="assets/app.css?v=7">
+<link rel="stylesheet" href="assets/app.css?v=8">
 </head>
 <?php if (!$me): ?>
 <body class="auth">
@@ -58,6 +58,7 @@ $name = $me ? ($me['name'] ?: $me['username']) : '';
     <nav id="views">
       <a href="#jobs"><?= ico('M4 7h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2M16 7V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v2') ?>Jobs<span class="n" id="navJobs"></span></a>
       <a href="#targets"><?= ico('M3 21h18M5 21V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16M9 7h1M14 7h1M9 11h1M14 11h1M9 15h1M14 15h1') ?>Target companies<span class="n" id="navTargets"></span></a>
+      <a href="#insights"><?= ico('M4 20V10M10 20V4M16 20v-7M22 20H2') ?>Insights</a>
       <a href="#settings"><?= ico('M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6') ?>Settings</a>
       <?php if ($me['is_admin']): ?><a href="#admin"><?= ico('M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75') ?>People and usage</a><?php endif; ?>
     </nav>
@@ -109,6 +110,7 @@ $name = $me ? ($me['name'] ?: $me['username']) : '';
       <div id="list"></div>
     </section>
     <section id="v-targets" class="view" hidden></section>
+    <section id="v-insights" class="view" hidden></section>
     <section id="v-settings" class="view" hidden></section>
     <section id="v-admin" class="view" hidden></section>
   </div>
@@ -130,7 +132,7 @@ $name = $me ? ($me['name'] ?: $me['username']) : '';
   </div>
 </dialog>
 <div id="toast" role="status"></div>
-<script src="assets/app.js?v=11"></script>
+<script src="assets/app.js?v=12"></script>
 </body>
 <?php endif; ?>
 </html>
