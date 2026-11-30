@@ -132,7 +132,7 @@ $name = $me ? ($me['name'] ?: $me['username']) : '';
   </div>
 </dialog>
 <div id="toast" role="status"></div>
-<script src="assets/app.js?v=12"></script>
+<script src="assets/app.js?v=13"></script>
 </body>
 <?php endif; ?>
 </html>

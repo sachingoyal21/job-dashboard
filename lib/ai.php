@@ -176,7 +176,9 @@ function score_system(array $user): string
         . "summary (one sentence, max 25 words, about the job itself: what the role does and for whom. Do not mention the candidate in it).\n"
         . "In strengths and gaps write \"the candidate\" or no subject at all; never he or she.\n"
         . "A post that begins with NAUKRI LISTING is a job-board listing: is_job is true, apply_methods is [\"link\"] with its Apply link as apply_link, "
-        . "and jd_detail is \"full\" when it gives a title, experience and skills.";
+        . "and jd_detail is \"full\" when it gives a title, experience and skills.\n"
+        . "A post with a line starting JOB DESCRIPTION SOURCE says where its description came from. Judge the match against that description. "
+        . "When the line says none, the full description is unknown: set jd_detail to \"thin\" and do not assume requirements that are not written.";
 }
 
 function score_user_msg(array $rows): string
@@ -438,6 +440,26 @@ function tailor_points(array $user, array $job): string
     $points = tag_of($raw, 'points');
     if ($points === '') throw new RuntimeException('The AI returned nothing. Try again.');
     return no_dashes($points);
+}
+
+/** A requirement-by-requirement check of the resume against one job's description. */
+function fit_check(array $user, array $job): string
+{
+    $system = "You check one candidate's resume against one job description, requirement by requirement, for the candidate's own use. "
+        . "Be exact and plain. Use only what the resume and the job text say; never assume experience that is not written. "
+        . "Do not flatter: a requirement the resume does not show is a gap.\n\n" . candidate_block($user);
+    $ask = "JOB TEXT:\n" . cut($job['post_text'], 9000) . "\n\nRole: {$job['role']}\nCompany: {$job['company']}\n\n"
+        . "Return exactly this, inside <fit></fit>, as plain text with no markdown:\n"
+        . "Verdict: Strong fit, Possible fit or Weak fit, then one sentence saying why.\n"
+        . "Based on: \"the full job description\" or \"a short summary only\" (say which the job text is).\n\n"
+        . "Requirements\nOne line per requirement the job states (up to 10, most important first). Start each line with \"Met:\", \"Partly:\" or \"Missing:\", "
+        . "then the requirement in the job's words, then \" - \" and the resume evidence in under 18 words, or what is absent.\n\n"
+        . "Stress in your application\nTwo lines: the resume facts that answer this job's biggest needs.\n\n"
+        . "Be ready for\nOne line: the gap an interviewer is most likely to raise and an honest way to address it.";
+    $raw = claude($user, 'tailor', $system, $ask, 6000);
+    $fit = tag_of($raw, 'fit');
+    if ($fit === '') throw new RuntimeException('The AI returned nothing. Try again.');
+    return no_dashes($fit);
 }
 
 /** Builds the profile summary and suggested LinkedIn searches from a resume. */

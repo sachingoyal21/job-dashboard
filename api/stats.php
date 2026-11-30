@@ -19,7 +19,7 @@ $bySource = [];
 $days = [];
 for ($i = 13; $i >= 0; $i--) $days[gmdate('Y-m-d', time() + 19800 - $i * 86400)] = ['collected' => 0, 'fit' => 0]; // dates in India time
 $reject = ['Not a job opening' => 0, 'Location outside your list' => 0, 'Asks for more experience' => 0, 'Asks for less experience' => 0,
-    '6-day work week' => 0, 'Match below your bar' => 0, 'Different kind of role' => 0, 'Other' => 0];
+    '6-day work week' => 0, 'Match below your bar' => 0, 'Different kind of role' => 0, 'Opening already closed' => 0, 'Other' => 0];
 $open = ['best_fit' => 0, 'close_fit' => 0, 'maybe_fit' => 0];
 $apply = ['email' => 0, 'link' => 0, 'dm' => 0, 'unclear' => 0];
 $companies = [];
@@ -51,6 +51,7 @@ foreach ($rows as $r) {
         elseif (str_contains($reasons, '6-day')) $reject['6-day work week']++;
         elseif (str_contains($reasons, '✗ match')) $reject['Match below your bar']++;
         elseif (str_contains($reasons, '✗ title')) $reject['Different kind of role']++;
+        elseif (str_contains($reasons, 'looks closed')) $reject['Opening already closed']++;
         else $reject['Other']++;
     }
     $wasSent = in_array($r['status'], $sent, true);

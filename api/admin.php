@@ -57,6 +57,14 @@ foreach ($pdo->query("SELECT kind, COUNT(*) AS calls, SUM(cost) AS cost FROM usa
     $kinds[] = ['kind' => $k['kind'], 'calls' => (int) $k['calls'], 'cost' => round((float) $k['cost'], 2)];
 }
 $err = @file_get_contents(cfg()['_dir'] . '/last-ai-error.txt');
+if (!empty($_GET['jd'])) {
+    // Checks what the server can read from one job link.
+    require_once __DIR__ . '/../lib/sources.php';
+    $u = (string) $_GET['jd'];
+    $html = safe_fetch($u, 12);
+    json_out(['status' => $GLOBALS['last_fetch_code'] ?? 0, 'html_bytes' => strlen($html), 'jsonld' => mb_strlen(jsonld_description($html)), 'page_text' => mb_strlen(html_to_text($html)),
+        'description' => mb_strlen($d = job_description($u)), 'starts' => cut($d, 160)]);
+}
 if (!empty($_GET['debug'])) {
     $raw = $pdo->query("SELECT v FROM meta WHERE k = 'last_score_raw'")->fetchColumn();
     $nj = $pdo->prepare('SELECT COUNT(*) FROM jobs2 WHERE user_id = ? AND ai_done = 1 AND is_job = 0');

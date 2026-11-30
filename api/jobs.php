@@ -11,13 +11,13 @@ if (isset($_GET['id'])) {
     $r = $st->fetch();
     if (!$r) json_out(['error' => 'Job not found'], 404);
     json_out(['post_text' => $r['post_text'], 'draft_subject' => $r['draft_subject'], 'draft_body' => $r['draft_body'], 'dm_body' => $r['dm_body'],
-        'resume_points' => $r['resume_points'], 'company_note' => $r['company_note']]);
+        'resume_points' => $r['resume_points'], 'company_note' => $r['company_note'], 'fit_check' => $r['fit_check'] ?? '']);
 }
 
 $cols = 'id, url, author, author_url, posted_ago, source, captured_at, ai_done, role, company, exp_min, exp_max, location_text, location_class,
     work_mode, working_days, apply_methods, apply_email, apply_link, match_score, strengths, gaps, summary, tag, reasons, status, notes, applied_at,
     CASE WHEN draft_body IS NULL OR draft_body = \'\' THEN 0 ELSE 1 END AS has_draft, CASE WHEN dm_body IS NULL OR dm_body = \'\' THEN 0 ELSE 1 END AS has_dm,
-    CASE WHEN resume_points IS NULL OR resume_points = \'\' THEN 0 ELSE 1 END AS has_points';
+    CASE WHEN resume_points IS NULL OR resume_points = \'\' THEN 0 ELSE 1 END AS has_points, CASE WHEN fit_check IS NULL OR fit_check = \'\' THEN 0 ELSE 1 END AS has_fit';
 $all = !empty($_GET['all']);
 $where = $all
     ? '(ai_done <> 1 OR is_job = 1)'
@@ -29,7 +29,7 @@ foreach ($st->fetchAll() as $r) {
     // Strict freshness rule: a job published too long ago is not shown, unless you already acted on it.
     if ($r['status'] === 'new' && too_old($r['posted_ago'], $r['captured_at'], $user['prefs'])) continue;
     foreach (['apply_methods', 'reasons', 'strengths', 'gaps'] as $k) $r[$k] = arr($r[$k]);
-    foreach (['ai_done', 'has_draft', 'has_dm', 'has_points'] as $k) $r[$k] = (int) $r[$k];
+    foreach (['ai_done', 'has_draft', 'has_dm', 'has_points', 'has_fit'] as $k) $r[$k] = (int) $r[$k];
     foreach (['exp_min', 'exp_max'] as $k) $r[$k] = $r[$k] === null ? null : (float) $r[$k];
     $r['match_score'] = $r['match_score'] === null ? null : (int) $r['match_score'];
     $out[] = $r;

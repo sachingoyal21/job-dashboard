@@ -102,6 +102,28 @@ async function showText(j, pre) {
   try { pre.textContent = (await api('jobs.php?id=' + encodeURIComponent(j.id))).post_text || ''; pre.dataset.loaded = '1'; } catch (e) { pre.textContent = e.message; }
 }
 
+// A requirement-by-requirement check of your resume against this job's description.
+function fitBox(j) {
+  const box = el('div', { class: 'points' });
+  const fill = (fit) => {
+    box.textContent = '';
+    box.append(el('pre', {}, fit), el('div', { class: 'actions' },
+      el('button', { onclick: () => navigator.clipboard.writeText(fit).then(() => toast('Copied'), () => {}) }, 'Copy'),
+      el('button', { onclick: () => { j._fit = null; j.has_fit = 0; j._wantFit = true; render(); } }, 'Check again')));
+  };
+  if (j._fit) { fill(j._fit); return box; }
+  box.textContent = j.has_fit ? 'Loading…' : 'Checking your resume against each requirement of this job… about 20 seconds.';
+  (async () => {
+    try {
+      let fit = j.has_fit ? (await api('jobs.php?id=' + encodeURIComponent(j.id))).fit_check || '' : '';
+      if (!fit) { fit = (await api('draft.php', { id: j.id, type: 'fit' })).fit; j.has_fit = 1; }
+      j._fit = fit;
+      fill(fit);
+    } catch (e) { box.textContent = e.message; }
+  })();
+  return box;
+}
+
 function pointsBox(j) {
   const box = el('div', { class: 'points' });
   const fill = (points) => {
@@ -142,13 +164,14 @@ function detail(j) {
   const pre = el('pre', {});
   d.append(el('details', { class: 'full', ontoggle: (e) => { if (e.target.open) showText(j, pre); } }, el('summary', {}, 'Read the full post'), pre));
   const a = el('div', { class: 'actions' });
-  if (scored) a.append(el('button', { onclick: () => { j._wantPoints = true; render(); } }, 'Tailor resume points'));
+  if (scored) a.append(el('button', { onclick: () => { j._wantFit = true; render(); } }, j.has_fit ? 'Show fit check' : 'Check my fit against the JD'), el('button', { onclick: () => { j._wantPoints = true; render(); } }, 'Tailor resume points'));
   const jobLink = link(j.url, ['web', 'careers', 'target', 'naukri'].includes(j.source) ? 'Open job page' : 'Open post') || link(j.author_url, 'Poster profile');
   if (jobLink) a.append(jobLink);
   if (OPEN.includes(j.status)) a.append(el('button', { onclick: () => setStatus(j, 'applied') }, 'Mark applied'), el('button', { onclick: () => setStatus(j, 'skipped') }, 'Skip'));
   a.append(el('input', { class: 'notes', type: 'text', name: 'job-note', autocomplete: 'off', placeholder: 'Add a note', value: j.notes || '', 'aria-label': 'Notes',
     onchange: async (e) => { j.notes = e.target.value; await api('update.php', { id: j.id, notes: j.notes }); toast('Note saved'); } }));
   d.append(a);
+  if (j._wantFit || j._fit) d.append(fitBox(j));
   if (j._wantPoints || j._points) d.append(pointsBox(j));
   return d;
 }

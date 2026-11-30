@@ -7,7 +7,7 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') json_out(['error' => 'POST only'], 40
 if (!ai_ready()) json_out(['error' => 'The AI key is not set on the server yet.'], 400);
 
 $b = body();
-$type = in_array($b['type'] ?? '', ['email', 'dm', 'points'], true) ? $b['type'] : 'email';
+$type = in_array($b['type'] ?? '', ['email', 'dm', 'points', 'fit'], true) ? $b['type'] : 'email';
 $st = db()->prepare('SELECT * FROM jobs2 WHERE id = ? AND user_id = ?');
 $st->execute([(string) ($b['id'] ?? ''), $user['id']]);
 $job = $st->fetch();
@@ -17,6 +17,11 @@ if (trim((string) $user['resume_text']) === '') json_out(['error' => 'Add your r
 @set_time_limit(180);
 session_write_close();
 try {
+    if ($type === 'fit') {
+        $fit = fit_check($user, $job);
+        db()->prepare('UPDATE jobs2 SET fit_check = ?, updated_at = ? WHERE id = ?')->execute([$fit, now(), $job['id']]);
+        json_out(['fit' => $fit]);
+    }
     if ($type === 'points') {
         $points = tailor_points($user, $job);
         db()->prepare('UPDATE jobs2 SET resume_points = ?, updated_at = ? WHERE id = ?')->execute([$points, now(), $job['id']]);

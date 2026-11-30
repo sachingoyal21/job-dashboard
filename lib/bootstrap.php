@@ -100,7 +100,8 @@ function migrate(PDO $pdo): void
     $tail = $mysql ? ' DEFAULT CHARSET=utf8mb4' : '';
     $pdo->exec('CREATE TABLE IF NOT EXISTS meta (k VARCHAR(40) NOT NULL PRIMARY KEY, v TEXT)' . $tail);
     $ver = (int) $pdo->query("SELECT v FROM meta WHERE k = 'schema'")->fetchColumn();
-    if ($ver >= 5) return;
+    if ($ver >= 6) return;
+    if ($ver >= 5) { migrate_v6($pdo); return; }
     if ($ver >= 4) { migrate_v5($pdo); return; }
     if ($ver >= 3) { migrate_v4($pdo, $tail); return; }
     if ($ver >= 2) { migrate_v3($pdo, $tail); return; }
@@ -240,6 +241,15 @@ function migrate_v5(PDO $pdo): void
     }
     $pdo->exec("DELETE FROM meta WHERE k = 'schema'");
     $pdo->exec("INSERT INTO meta (k, v) VALUES ('schema', '5')");
+    migrate_v6($pdo);
+}
+
+/** A stored requirement-by-requirement fit check per job. */
+function migrate_v6(PDO $pdo): void
+{
+    try { $pdo->exec('ALTER TABLE jobs2 ADD COLUMN fit_check TEXT'); } catch (Throwable $e) { /* already there */ }
+    $pdo->exec("DELETE FROM meta WHERE k = 'schema'");
+    $pdo->exec("INSERT INTO meta (k, v) VALUES ('schema', '6')");
 }
 
 // ---------- HTTP helpers ----------

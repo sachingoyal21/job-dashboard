@@ -27,6 +27,7 @@ function safe_fetch(string $url, int $timeout = 12, int $maxBytes = 1500000): st
     curl_exec($ch);
     $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
     curl_close($ch);
+    $GLOBALS['last_fetch_code'] = $code;
     return $code >= 200 && $code < 300 ? $buf : '';
 }
 
@@ -75,6 +76,155 @@ function websearch_jobs(array $user): int
 }
 
 /** Saves the <job> blocks from a search reply. Returns [number added, company names seen]. */
+/** Pulls the description out of a schema.org JobPosting block, which most careers pages embed for search engines. */
+function jsonld_description(string $html): string
+{
+    if (!preg_match_all('~<script[^>]+application/ld\+json[^>]*>(.*?)</script>~is', $html, $m)) return '';
+    foreach ($m[1] as $block) {
+        $data = json_decode(html_entity_decode(trim($block), ENT_QUOTES | ENT_HTML5, 'UTF-8'), true) ?? json_decode(trim($block), true);
+        if (!is_array($data)) continue;
+        $stack = [$data];
+        while ($stack) {
+            $node = array_pop($stack);
+            if (!is_array($node)) continue;
+            $type = $node['@type'] ?? '';
+            if (($type === 'JobPosting' || (is_array($type) && in_array('JobPosting', $type, true))) && !empty($node['description']) && is_string($node['description'])) {
+                $extra = '';
+                foreach (['qualifications', 'responsibilities', 'skills', 'experienceRequirements', 'educationRequirements'] as $k) {
+                    if (!empty($node[$k]) && is_string($node[$k])) $extra .= "\n" . ucfirst($k) . ': ' . $node[$k];
+                }
+                return html_to_text(html_entity_decode($node['description'], ENT_QUOTES | ENT_HTML5, 'UTF-8') . $extra);
+            }
+            foreach ($node as $v) if (is_array($v)) $stack[] = $v;
+        }
+    }
+    return '';
+}
+
+/**
+ * The full description for one job link, read from the company's own page.
+ * Uses the applicant-tracking system's public data where there is one (Lever, Greenhouse, Ashby, Workday),
+ * otherwise the page's embedded job data or its main text. Returns '' when nothing usable can be read.
+ */
+function job_description(string $url): string
+{
+    $host = strtolower((string) parse_url($url, PHP_URL_HOST));
+    $path = (string) parse_url($url, PHP_URL_PATH);
+    $text = '';
+    $GLOBALS['jd_gone'] = false; // set when the posting's own page says it no longer exists
+    $GLOBALS['last_fetch_code'] = 0;
+    $gone = fn() => in_array($GLOBALS['last_fetch_code'] ?? 0, [404, 410], true);
+    if ($host === 'jobs.lever.co' && preg_match('~^/([^/]+)/([0-9a-f-]{20,})~i', $path, $m)) {
+        $j = json_decode(safe_fetch("https://api.lever.co/v0/postings/$m[1]/$m[2]", 15), true);
+        if (is_array($j) && !empty($j['text'])) {
+            $text = (string) ($j['descriptionPlain'] ?? '');
+            foreach ((array) ($j['lists'] ?? []) as $l) $text .= "\n\n" . ($l['text'] ?? '') . "\n" . html_to_text((string) ($l['content'] ?? ''));
+            $text .= "\n\n" . (string) ($j['additionalPlain'] ?? '');
+        }
+    } elseif (str_ends_with($host, 'greenhouse.io') && preg_match('~^/(?:embed/job_app\?for=)?([^/]+)/jobs/(\d+)~', $path, $m)) {
+        $j = json_decode(safe_fetch("https://boards-api.greenhouse.io/v1/boards/$m[1]/jobs/$m[2]", 15), true);
+        if (is_array($j) && !empty($j['content'])) $text = html_to_text(html_entity_decode((string) $j['content'], ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+    } elseif ($host === 'jobs.ashbyhq.com' && preg_match('~^/([^/]+)/([0-9a-f-]{20,})~i', $path, $m)) {
+        $data = json_decode(safe_fetch('https://api.ashbyhq.com/posting-api/job-board/' . rawurlencode(urldecode($m[1])), 20, 12000000), true);
+        foreach ((array) ($data['jobs'] ?? []) as $j) {
+            if (($j['id'] ?? '') === $m[2] || str_contains((string) ($j['jobUrl'] ?? ''), $m[2])) { $text = (string) ($j['descriptionPlain'] ?? ''); break; }
+        }
+    } elseif (preg_match('~^([a-z0-9-]+)\.wd\d+\.myworkdayjobs\.com$~', $host, $h) && preg_match('~^/(?:[a-z]{2}-[A-Z]{2}/)?([^/]+)(/job/.+)$~', $path, $m)) {
+        $j = json_decode(safe_fetch("https://$host/wday/cxs/$h[1]/$m[1]$m[2]", 15), true);
+        if (is_array($j) && !empty($j['jobPostingInfo']['jobDescription'])) $text = html_to_text((string) $j['jobPostingInfo']['jobDescription']);
+    }
+    $text = trim($text);
+    if (mb_strlen($text) >= 400) return cut($text, 9000);
+    $apiGone = $gone() && preg_match('~lever\.co$|greenhouse\.io$~', $host);
+
+    $html = safe_fetch($url, 12);
+    if ($html === '') { $GLOBALS['jd_gone'] = $gone() || $apiGone; return ''; }
+    if ($apiGone) { $GLOBALS['jd_gone'] = true; return ''; } // the board still loads, but this posting is no longer on it
+    $ld = jsonld_description($html);
+    if (mb_strlen($ld) >= 400) return cut($ld, 9000);
+    // Plain page text counts only when it reads like a job description, and from where that part starts.
+    $page = html_to_text($html);
+    if (mb_strlen($page) < 800 || !preg_match_all('~responsibilit|requirement|qualification|what you.ll|what you will|about the role|key skills|must have|years of experience~i', $page, $hits, PREG_OFFSET_CAPTURE) || count($hits[0]) < 2) return '';
+    $start = max(0, $hits[0][0][1] - 1500);
+    return cut(ltrim(substr($page, $start)), 9000);
+}
+
+/** Last resort for a page that cannot be read directly: a web search for the same posting. */
+function jd_from_search(array $user, string $title, string $company, string $url): string
+{
+    try {
+        $raw = claude($user, 'lookup', 'You find the text of one specific job posting on the web. Report only what the search results say. Never invent requirements.',
+            "Job: $title\nCompany: $company\nPosting link: $url\n\nSearch for this exact posting. If you find its description, return the responsibilities and the requirements "
+            . "(experience, skills, education) as the posting states them, in up to 250 words, inside <jd></jd>. If you cannot find this posting's description, return <jd>none</jd>.",
+            4000, [['type' => 'web_search_20250305', 'name' => 'web_search', 'max_uses' => 2]]);
+    } catch (CapReached $e) {
+        throw $e;
+    } catch (Throwable $e) {
+        return '';
+    }
+    $jd = trim(tag_of($raw, 'jd'));
+    return mb_strlen($jd) >= 250 && strtolower($jd) !== 'none' ? cut($jd, 4000) : '';
+}
+
+const JD_FULL = "JOB DESCRIPTION SOURCE: the company's own job page (full text)";
+const JD_SEARCH = 'JOB DESCRIPTION SOURCE: found by web search, because the job page could not be read directly';
+const JD_NONE = 'JOB DESCRIPTION SOURCE: none. The job page could not be read, so only this short summary is known';
+
+/** The text stored for a job found on the web: its header, where the description came from, and the description. */
+function job_text(array $user, array $f): ?string
+{
+    $head = "{$f['title']}\nCompany: {$f['company']}\nLocation: {$f['location']}\nPosted: {$f['posted']}\n\n";
+    $jd = job_description($f['url']);
+    if ($jd !== '') return $head . JD_FULL . "\n\n" . $jd;
+    if (!empty($GLOBALS['jd_gone'])) return null; // the posting has been taken down
+    $jd = jd_from_search($user, $f['title'], $f['company'], $f['url']);
+    if ($jd !== '') return $head . JD_SEARCH . "\n\n" . $jd;
+    return $head . JD_NONE . ":\n\n" . $f['about'];
+}
+
+/**
+ * Re-reads the description of web and target-company jobs saved before descriptions were fetched properly,
+ * and sends them back to be matched again. Returns counts by where the description came from.
+ */
+function reread_descriptions(array $user, int $n = 6): array
+{
+    $pdo = db();
+    $cond = "user_id = ? AND source IN ('web', 'target') AND dup_of IS NULL AND url <> '' AND status IN ('new', 'to_apply')
+        AND post_text NOT LIKE '%SOURCE: the company%' AND post_text NOT LIKE '%[link checked]%'";
+    $st = $pdo->prepare("SELECT id, url, post_text FROM jobs2 WHERE $cond ORDER BY captured_at DESC LIMIT " . max(1, min(12, $n)));
+    $st->execute([$user['id']]);
+    $out = ['full' => 0, 'search' => 0, 'none' => 0, 'closed' => 0, 'left' => 0];
+    foreach ($st->fetchAll() as $r) {
+        $old = (string) $r['post_text'];
+        if (str_contains($old, 'JOB DESCRIPTION SOURCE:')) {
+            // Already re-read once: only confirm the posting is still up, and upgrade it if the page can now be read.
+            $jd = job_description($r['url']);
+            if (!empty($GLOBALS['jd_gone'])) $text = null;
+            elseif ($jd !== '') $text = explode('JOB DESCRIPTION SOURCE:', $old, 2)[0] . JD_FULL . "\n\n" . $jd;
+            else { db()->prepare('UPDATE jobs2 SET post_text = ? WHERE id = ?')->execute([cut($old . "\n[link checked]", 12000), $r['id']]); $out[str_contains($old, JD_SEARCH) ? 'search' : 'none']++; continue; }
+        } else {
+            [$head, $body] = array_pad(explode("\n\n", $old, 2), 2, '');
+            $f = ['title' => trim((string) strtok($head, "\n")), 'company' => '', 'location' => '', 'posted' => '', 'url' => $r['url'], 'about' => mb_strlen($body) < 900 ? $body : cut($body, 500)];
+            foreach (['company', 'location', 'posted'] as $k) if (preg_match('~^' . ucfirst($k) . ':\s*(.*)$~mi', $head, $m)) $f[$k] = trim($m[1]);
+            $text = job_text($user, $f);
+        }
+        if ($text === null) {
+            // The posting's own page is gone: take it off the list instead of matching it.
+            db()->prepare("UPDATE jobs2 SET ai_done = 1, is_job = 1, tag = 'not_fit', reasons = ?, post_text = ?, updated_at = ? WHERE id = ?")
+                ->execute([json_encode(['✗ the job page is gone, so this opening looks closed'], JSON_UNESCAPED_UNICODE), cut($old . "\n[link checked]", 12000), now(), $r['id']]);
+            $out['closed']++;
+            continue;
+        }
+        $out[str_contains($text, JD_FULL) ? 'full' : (str_contains($text, JD_SEARCH) ? 'search' : 'none')]++;
+        db()->prepare('UPDATE jobs2 SET post_text = ?, ai_done = 0, fit_check = NULL, updated_at = ? WHERE id = ?')
+            ->execute([cut($text . (str_contains($text, JD_FULL) ? '' : "\n[link checked]"), 12000), now(), $r['id']]);
+    }
+    $c = db()->prepare("SELECT COUNT(*) FROM jobs2 WHERE $cond");
+    $c->execute([$user['id']]);
+    $out['left'] = (int) $c->fetchColumn();
+    return $out;
+}
+
 function store_found(array $user, string $raw, string $source, int $max): array
 {
     preg_match_all('~<job>(.*?)</job>~s', $raw, $m);
@@ -88,10 +238,13 @@ function store_found(array $user, string $raw, string $source, int $max): array
         if (!preg_match('~^https?://~i', $f['url']) || $f['title'] === '') continue;
         if (preg_match('~(^|\.)(linkedin\.com|naukri\.com|jooble\.org|talent\.com|indeed\.com)$~i', (string) parse_url($f['url'], PHP_URL_HOST))) continue;
         if (mb_strlen($f['posted']) > 30) $f['posted'] = 'unknown';
-        $page = html_to_text(safe_fetch($f['url']));
-        $bodyText = mb_strlen($page) > 800 ? cut($page, 9000) : $f['about'];
-        $text = "{$f['title']}\nCompany: {$f['company']}\nLocation: {$f['location']}\nPosted: {$f['posted']}\n\n$bodyText";
-        if (add_job($user, 'web:' . sha1($f['url']), $source, ['url' => $f['url'], 'company' => $f['company'], 'posted' => $f['posted'], 'text' => $text])) $added++;
+        $key = 'web:' . sha1($f['url']);
+        $has = db()->prepare('SELECT 1 FROM jobs2 WHERE id = ?');
+        $has->execute([sha1($user['id'] . '|' . $key)]);
+        if ($has->fetchColumn() || too_old($f['posted'], now(), $user['prefs'])) { $companies[] = mb_strtolower($f['company']); continue; }
+        $text = job_text($user, $f); // the real description, so the match is judged against it
+        if ($text === null) { $companies[] = mb_strtolower($f['company']); continue; } // posting already taken down
+        if (add_job($user, $key, $source, ['url' => $f['url'], 'company' => $f['company'], 'posted' => $f['posted'], 'text' => $text])) $added++;
         $companies[] = mb_strtolower($f['company']);
     }
     return [$added, $companies];

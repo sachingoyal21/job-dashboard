@@ -41,12 +41,13 @@ if ($action === 'accept_risk') {
 } elseif ($action === 'save_targets') {
     save_targets($user, $b['targets'] ?? '');
     if (!empty($b['recheck'])) db()->prepare('UPDATE targets SET last_checked = NULL WHERE user_id = ?')->execute([$user['id']]);
-} elseif (in_array($action, ['build_profile', 'find_jobs', 'extract_resume', 'retarget', 'suggest_watchlist', 'check_targets'], true)) {
+} elseif (in_array($action, ['build_profile', 'find_jobs', 'extract_resume', 'retarget', 'suggest_watchlist', 'check_targets', 'reread_descriptions'], true)) {
     if (!ai_ready()) json_out(['error' => 'The AI key is not set on the server yet.'], 400);
     if ($action !== 'extract_resume' && trim((string) $user['resume_text']) === '') json_out(['error' => 'Add your resume and save it first.'], 400);
     @set_time_limit(240);
     session_write_close();
     try {
+        if ($action === 'reread_descriptions') json_out(['ok' => true] + reread_descriptions($user, 2));
         if ($action === 'check_targets') {
             $uid = $user['id'];
             $run = run_get('tg', $uid, TARGETS_STALE);
