@@ -1,12 +1,12 @@
 const $ = (id) => document.getElementById(id);
-const TABS = [['mail', 'Mail apply'], ['dm', 'LinkedIn DM'], ['link', 'Apply link / form'], ['other', 'Unclear how to apply'], ['unscored', 'Being read by AI']];
+const TABS = [['all', 'All jobs'], ['mail', 'Mail apply'], ['dm', 'LinkedIn DM'], ['link', 'Apply link / form'], ['other', 'Unclear how to apply'], ['unscored', 'Being read by AI']];
 const TAGS = { best_fit: 'Best fit', close_fit: 'Close fit', maybe_fit: 'Maybe fit', not_fit: 'Not a fit' };
 const TAG_ORDER = { best_fit: 0, close_fit: 1, maybe_fit: 2, not_fit: 3 };
 const STATUSES = { new: 'New', to_apply: 'To apply', applied: 'Applied', followed_up: 'Followed up', interview: 'Interview', offer: 'Offer', rejected: 'Rejected', skipped: 'Skipped' };
 const SOURCES = { feed: 'LinkedIn feed', search: 'LinkedIn search', web: 'Web search', careers: 'Company page', target: 'Target company' };
 const OPEN = ['new', 'to_apply'];
 let jobs = [], counts = {}, pending = 0, loadedAll = false, me = null, scoring = false;
-let tab = localStorage.getItem('tab') || 'mail';
+let tab = localStorage.getItem('tab2') || 'all';
 
 function el(tag, attrs = {}, ...kids) {
   const e = document.createElement(tag);
@@ -57,12 +57,12 @@ async function api(path, data) {
 
 // ---------- Jobs ----------
 function tabsOf(j) {
-  if (j.ai_done !== 1) return ['unscored'];
+  if (j.ai_done !== 1) return ['all', 'unscored'];
   const t = [];
   if (j.apply_methods.includes('email')) t.push('mail');
   if (j.apply_methods.includes('dm')) t.push('dm');
   if (j.apply_methods.includes('link')) t.push('link');
-  return t.length ? t : ['other'];
+  return ['all', ...(t.length ? t : ['other'])];
 }
 
 function passes(j) {
@@ -156,9 +156,12 @@ function row(j) {
   const scored = j.ai_done === 1;
   const open = openId === j.id;
   let primary = null;
-  if (scored && tab === 'mail') primary = el('button', { class: 'dark', onclick: () => openDraft(j, 'email') }, j.has_draft ? 'Open draft' : 'Draft email');
-  if (scored && tab === 'dm') primary = el('button', { class: 'dark', onclick: () => openDraft(j, 'dm') }, j.has_dm ? 'Open draft' : 'Draft message');
-  if (scored && tab === 'link') primary = link(j.apply_link, 'Apply', 'btn dark');
+  // On "All jobs" the button follows the job's own way to apply: email first, then link, then DM.
+  const m = j.apply_methods || [];
+  const kind = tab !== 'all' ? tab : m.includes('email') ? 'mail' : m.includes('link') ? 'link' : m.includes('dm') ? 'dm' : '';
+  if (scored && kind === 'mail') primary = el('button', { class: 'dark', onclick: () => openDraft(j, 'email') }, j.has_draft ? 'Open draft' : 'Draft email');
+  if (scored && kind === 'dm') primary = el('button', { class: 'dark', onclick: () => openDraft(j, 'dm') }, j.has_dm ? 'Open draft' : 'Draft message');
+  if (scored && kind === 'link') primary = link(j.apply_link, 'Apply', 'btn dark');
   const sub = el('div', { class: 'row-sub' },
     el('span', { class: 'pill ' + (scored ? j.tag : '') }, scored ? (TAGS[j.tag] || j.tag) : (j.ai_done === -1 ? 'AI could not read' : 'AI is reading')));
   if (scored) sub.append(el('span', {}, expLabel(j)), el('span', { class: 'dot' }, j.location_text || 'Location not stated'));
@@ -186,7 +189,7 @@ function render() {
   for (const [id, label] of TABS) {
     const n = jobs.filter((j) => tabsOf(j).includes(id) && passes(j)).length;
     if ((id === 'other' || id === 'unscored') && n === 0 && tab !== id) continue;
-    nav.append(el('button', { class: id === tab ? 'on' : '', onclick: () => { tab = id; localStorage.setItem('tab', id); render(); } }, label, el('span', { class: 'count' }, String(n))));
+    nav.append(el('button', { class: id === tab ? 'on' : '', onclick: () => { tab = id; localStorage.setItem('tab2', id); render(); } }, label, el('span', { class: 'count' }, String(n))));
   }
   const rows = jobs.filter((j) => tabsOf(j).includes(tab) && passes(j)).sort((x, y) =>
     (TAG_ORDER[x.tag] ?? 9) - (TAG_ORDER[y.tag] ?? 9) || (y.match_score || 0) - (x.match_score || 0) || String(y.captured_at).localeCompare(String(x.captured_at)));
@@ -570,7 +573,7 @@ if ($('list')) {
   $('btnTargets').addEventListener('click', () => checkAllTargets().catch((e) => toast(e.message)));
   $('fTag').addEventListener('input', () => { if (['not_fit', 'all'].includes($('fTag').value) && !loadedAll) load().catch(() => {}); else render(); });
   for (const id of ['q', 'fStatus', 'fSource']) $(id).addEventListener('input', render);
-  if (!TABS.some(([id]) => id === tab)) tab = 'mail';
+  if (!TABS.some(([id]) => id === tab)) tab = 'all';
   window.addEventListener('hashchange', route);
   route();
   api('me.php').then((m) => {
