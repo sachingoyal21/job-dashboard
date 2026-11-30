@@ -181,3 +181,18 @@ dialog .rowbtns { display: flex; gap: 8px; margin-top: 16px; }
   .filters input[type=search] { grid-column: 1 / -1; max-width: none; }
   .filters select { width: 100%; min-width: 0; }
 }
+
+/* Progress of a run the user started (web search, company check) */
+#runbar { display: grid; gap: 10px; margin-bottom: 18px; }
+#runbar[hidden] { display: none; }
+.run { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; background: var(--subtle); }
+.run-top { display: flex; align-items: center; gap: 10px; }
+.run-top b { font-weight: 600; }
+.run-top .grow { flex: 1; }
+.run-sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
+.bar { height: 6px; border-radius: 99px; background: #e5e7eb; overflow: hidden; margin-top: 10px; }
+.bar > i { display: block; height: 100%; background: var(--dark, #111827); border-radius: 99px; transition: width .6s linear; }
+.spin { width: 14px; height: 14px; border: 2px solid #d1d5db; border-top-color: #111827; border-radius: 50%; animation: spin .8s linear infinite; flex: none; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spin { animation: none; } .bar > i { transition: none; } }
+button.busy { opacity: .6; cursor: not-allowed; }

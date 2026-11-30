@@ -35,7 +35,7 @@ $name = $me ? ($me['name'] ?: $me['username']) : '';
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <title>Job dashboard</title>
-<link rel="stylesheet" href="assets/app.css?v=6">
+<link rel="stylesheet" href="assets/app.css?v=7">
 </head>
 <?php if (!$me): ?>
 <body class="auth">
@@ -70,12 +70,13 @@ $name = $me ? ($me['name'] ?: $me['username']) : '';
   </aside>
 
   <div class="main">
+    <div id="runbar" hidden></div>
     <section id="v-jobs" class="view">
       <div class="head">
         <div><h1>Jobs</h1><p id="stats">Openings matched against your resume.</p></div>
         <div class="grow"></div>
-        <button id="btnFind"><?= ico('M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16M21 21l-4.35-4.35') ?>Search the web</button>
-        <button id="btnTargets"><?= ico('M3 21h18M5 21V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16M9 7h1M14 7h1M9 11h1M14 11h1') ?>Check target companies</button>
+        <button id="btnFind"><?= ico('M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16M21 21l-4.35-4.35') ?><span class="lab">Search the web</span></button>
+        <button id="btnTargets"><?= ico('M3 21h18M5 21V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16M9 7h1M14 7h1M9 11h1M14 11h1') ?><span class="lab">Check target companies</span></button>
       </div>
       <div id="tabs" class="tabs"></div>
       <div class="filters">
@@ -128,7 +129,7 @@ $name = $me ? ($me['name'] ?: $me['username']) : '';
   </div>
 </dialog>
 <div id="toast" role="status"></div>
-<script src="assets/app.js?v=9"></script>
+<script src="assets/app.js?v=10"></script>
 </body>
 <?php endif; ?>
 </html>

@@ -23,7 +23,10 @@ function me_out(array $u): void
     ]);
 }
 
-if ($_SERVER['REQUEST_METHOD'] === 'GET') me_out($user);
+if ($_SERVER['REQUEST_METHOD'] === 'GET') {
+    if (isset($_GET['runs'])) json_out(['runs' => runs_status($user)]);
+    me_out($user);
+}
 
 $b = body();
 $action = (string) ($b['action'] ?? 'save');
@@ -32,6 +35,9 @@ if ($action === 'accept_risk') {
 } elseif ($action === 'password') {
     if (strlen((string) ($b['password'] ?? '')) < 8) json_out(['error' => 'Use at least 8 characters.'], 400);
     $pdo->prepare('UPDATE users SET password_hash = ? WHERE id = ?')->execute([password_hash((string) $b['password'], PASSWORD_DEFAULT), $user['id']]);
+} elseif ($action === 'stop_targets') {
+    run_clear('tg', $user['id']);
+    json_out(['ok' => true, 'runs' => runs_status($user)]);
 } elseif ($action === 'save_targets') {
     save_targets($user, $b['targets'] ?? '');
     if (!empty($b['recheck'])) db()->prepare('UPDATE targets SET last_checked = NULL WHERE user_id = ?')->execute([$user['id']]);
@@ -42,8 +48,40 @@ if ($action === 'accept_risk') {
     session_write_close();
     try {
         if ($action === 'check_targets') {
-            $r = targets_jobs($user, 8);
-            json_out(['ok' => true] + $r + ['targets' => targets_summary($user)]);
+            $uid = $user['id'];
+            $run = run_get('tg', $uid, TARGETS_STALE);
+            if ($run && !empty($run['busy']) && time() - (int) $run['busy'] < BATCH_BUSY) {
+                json_out(['error' => 'A company check is already running.', 'busy' => true, 'runs' => runs_status($user)], 409);
+            }
+            if (!empty($b['start'])) {
+                if ($run) json_out(['error' => 'A company check is already running.', 'busy' => false, 'runs' => runs_status($user)], 409);
+                $n = db()->prepare('SELECT COUNT(*) FROM targets WHERE user_id = ?');
+                $n->execute([$uid]);
+                $total = (int) $n->fetchColumn();
+                if (!$total) json_out(['error' => 'Add companies to your target list first.'], 400);
+                $run = ['started' => time(), 'total' => $total, 'done' => 0, 'added' => 0, 'batches' => 0, 'secs' => 0];
+            }
+            if (!$run) json_out(['error' => 'The company check was stopped.', 'stopped' => true, 'runs' => runs_status($user)], 409);
+            ignore_user_abort(true); // a refresh must not lose the batch that is in flight
+            $run['busy'] = time();
+            run_put('tg', $uid, $run);
+            $t0 = time();
+            try {
+                $r = targets_jobs($user, 8);
+            } catch (Throwable $e) {
+                if ($cur = run_get('tg', $uid, TARGETS_STALE)) { $cur['busy'] = 0; run_put('tg', $uid, $cur); }
+                throw $e;
+            }
+            $cur = run_get('tg', $uid, TARGETS_STALE);
+            if (!$cur) json_out(['ok' => true, 'finished' => true, 'stopped' => true, 'done' => $run['done'] + count($r['checked']), 'added' => $run['added'] + $r['added'], 'runs' => runs_status($user)]);
+            $cur['busy'] = 0;
+            $cur['done'] = min($cur['total'], $cur['done'] + count($r['checked']));
+            $cur['added'] += $r['added'];
+            $cur['batches']++;
+            $cur['secs'] += time() - $t0;
+            $finished = $cur['done'] >= $cur['total'] || !count($r['checked']);
+            if ($finished) run_clear('tg', $uid); else run_put('tg', $uid, $cur);
+            json_out(['ok' => true, 'finished' => $finished, 'done' => $cur['done'], 'added' => $cur['added'], 'runs' => runs_status($user)]);
         }
         if ($action === 'extract_resume') {
             $bytes = base64_decode((string) ($b['data'] ?? ''), true);
@@ -71,8 +109,26 @@ if ($action === 'accept_risk') {
             json_out($out);
         }
         if ($action === 'find_jobs') {
+            $uid = $user['id'];
+            $st = db()->prepare('SELECT v FROM meta WHERE k = ?');
+            $st->execute(["dur:web:$uid"]);
+            $est = max(40, min(300, (int) $st->fetchColumn() ?: 100));
+            $t0 = time();
+            if (!run_begin('web', $uid, ['started' => $t0, 'step' => 'web', 'estimate' => $est], WEB_STALE)) {
+                json_out(['error' => 'A web search is already running.', 'busy' => true, 'runs' => runs_status($user)], 409);
+            }
+            ignore_user_abort(true); // keep going if the page is refreshed
+            register_shutdown_function(function () use ($uid) { try { run_clear('web', $uid); } catch (Throwable $e) {} });
             $web = !empty($user['prefs']['web_search']) ? websearch_jobs($user) : 0;
-            json_out(['ok' => true, 'web' => $web, 'careers' => watchlist_jobs($user)]);
+            run_put('web', $uid, ['started' => $t0, 'step' => 'boards', 'estimate' => $est]);
+            $careers = watchlist_jobs($user);
+            $pdo2 = db();
+            foreach (["dur:web:$uid" => (string) (time() - $t0), "last:web:$uid" => json_encode(['web' => $web, 'careers' => $careers, 'at' => time()])] as $k => $v) {
+                $pdo2->prepare('DELETE FROM meta WHERE k = ?')->execute([$k]);
+                $pdo2->prepare('INSERT INTO meta (k, v) VALUES (?, ?)')->execute([$k, $v]);
+            }
+            run_clear('web', $uid);
+            json_out(['ok' => true, 'web' => $web, 'careers' => $careers, 'runs' => runs_status($user)]);
         }
         $built = build_profile($user);
         $profile = array_merge($user['profile'], ['summary' => $built['summary']]);

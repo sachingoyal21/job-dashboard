@@ -318,3 +318,73 @@ function suggest_watchlist(array $user): array
     usort($checked, fn($a, $b) => $b['open'] <=> $a['open']);
     return array_slice($checked, 0, 15);
 }
+
+// ---------- Runs the user starts by hand (web search, target company check) ----------
+// One small record per user and kind in `meta`, so a run blocks a second one, shows progress
+// in every tab and survives a page refresh.
+function run_key(string $kind, $uid): string { return "run:$kind:$uid"; }
+
+function run_get(string $kind, $uid, int $staleAfter): ?array
+{
+    $st = db()->prepare('SELECT v FROM meta WHERE k = ?');
+    $st->execute([run_key($kind, $uid)]);
+    $r = json_decode((string) $st->fetchColumn(), true);
+    if (!is_array($r)) return null;
+    if (time() - (int) ($r['touched'] ?? 0) > $staleAfter) { run_clear($kind, $uid); return null; }
+    return $r;
+}
+
+function run_put(string $kind, $uid, array $r): void
+{
+    $r['touched'] = time();
+    $k = run_key($kind, $uid);
+    $pdo = db();
+    $pdo->prepare('DELETE FROM meta WHERE k = ?')->execute([$k]);
+    $pdo->prepare('INSERT INTO meta (k, v) VALUES (?, ?)')->execute([$k, json_encode($r)]);
+}
+
+function run_clear(string $kind, $uid): void
+{
+    db()->prepare('DELETE FROM meta WHERE k = ?')->execute([run_key($kind, $uid)]);
+}
+
+// Claims a run. False when one is already going.
+function run_begin(string $kind, $uid, array $r, int $staleAfter): bool
+{
+    if (run_get($kind, $uid, $staleAfter)) return false;
+    $r['touched'] = time();
+    try {
+        db()->prepare('INSERT INTO meta (k, v) VALUES (?, ?)')->execute([run_key($kind, $uid), json_encode($r)]);
+        return true;
+    } catch (Throwable $e) {
+        return false; // another request claimed it first
+    }
+}
+
+const WEB_STALE = 420;      // a web search never takes this long; after it the lock is ignored
+const TARGETS_STALE = 600;  // no batch for 10 minutes means the tab was closed
+const BATCH_BUSY = 260;
+
+function runs_status(array $user): array
+{
+    $uid = $user['id'];
+    $now = time();
+    $out = ['web' => null, 'targets' => null, 'last_web' => null];
+    if ($w = run_get('web', $uid, WEB_STALE)) {
+        $out['web'] = ['step' => $w['step'] ?? 'web', 'elapsed' => $now - (int) $w['started'], 'estimate' => (int) ($w['estimate'] ?? 100)];
+    }
+    if ($t = run_get('tg', $uid, TARGETS_STALE)) {
+        $batches = max(0, (int) ($t['batches'] ?? 0));
+        $per = $batches ? (int) round(($t['secs'] ?? 0) / $batches) : 65;
+        $left = (int) ceil(max(0, $t['total'] - $t['done']) / 8);
+        $out['targets'] = ['total' => (int) $t['total'], 'done' => (int) $t['done'], 'added' => (int) $t['added'],
+            'elapsed' => $now - (int) $t['started'], 'remaining' => $left * max(20, $per),
+            'busy' => !empty($t['busy']) && $now - (int) $t['busy'] < BATCH_BUSY];
+    }
+    $st = db()->prepare('SELECT v FROM meta WHERE k = ?');
+    $st->execute(["last:web:$uid"]);
+    $l = json_decode((string) $st->fetchColumn(), true);
+    if (is_array($l)) $out['last_web'] = $l;
+    return $out;
+}
+

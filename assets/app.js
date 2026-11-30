@@ -51,7 +51,7 @@ async function api(path, data) {
   const res = await fetch('api/' + path, data ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) } : {});
   if (res.status === 401) { location.reload(); throw new Error('Logged out'); }
   const out = await res.json().catch(() => ({ error: 'Server error ' + res.status }));
-  if (!res.ok) throw new Error(out.error || 'Server error ' + res.status);
+  if (!res.ok) throw Object.assign(new Error(out.error || 'Server error ' + res.status), { status: res.status, data: out });
   return out;
 }
 
@@ -425,43 +425,118 @@ async function renderSettings() {
 }
 
 // ---------- Target companies ----------
-// One click checks the whole list, 8 companies per request, until every company has been looked at.
-const run = { on: false, stop: false, done: 0, total: 0, added: 0, text: '' };
-function runStatus() {
-  for (const id of ['msg', 'tMsg']) { const n = $(id); if (n) n.textContent = run.text; }
-  for (const id of ['btnTargets', 'tCheck']) { const n = $(id); if (n) n.disabled = run.on; }
-  const s = $('tStop'); if (s) s.hidden = !run.on;
+// Runs are recorded on the server, so progress shows in every tab, survives a refresh,
+// and a second request is refused while one is going.
+let runs = { web: null, targets: null }, runsAt = 0, driving = false, webMine = false, runNote = '';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const clock = (sec) => { sec = Math.max(0, Math.round(sec)); return sec < 90 ? `${sec} sec` : `${Math.round(sec / 60)} min`; };
+
+function setRuns(r) { if (r) { runs = { web: r.web, targets: r.targets }; runsAt = Date.now(); } drawRuns(); }
+async function syncRuns() { try { setRuns((await api('me.php?runs=1')).runs); } catch {} return runs; }
+
+// Rebuilds the banner only when its shape changes; every second it just updates the numbers,
+// so the Stop button is never replaced under the pointer.
+let runSig = '';
+function drawRuns() {
+  const bar = $('runbar');
+  const since = (Date.now() - runsAt) / 1000;
+  const v = {};
+  if (runs.web) {
+    const ran = runs.web.elapsed + since, est = Math.max(runs.web.estimate, 30), left = est - ran;
+    v.wTitle = runs.web.step === 'boards' ? 'Checking your company career boards' : 'Searching the web for openings';
+    v.wLeft = left > 5 ? `about ${clock(left)} left` : 'almost done';
+    v.wSub = `Step ${runs.web.step === 'boards' ? 2 : 1} of 2 · running for ${clock(ran)}. You can keep using the dashboard.`;
+    v.wBar = Math.min(95, Math.round((ran / est) * 100));
+  }
+  if (runs.targets) {
+    const t = runs.targets;
+    v.tTitle = `Checking target companies: ${t.done} of ${t.total}`;
+    v.tLeft = `about ${clock(Math.max(0, t.remaining - Math.min(since, 60)))} left`;
+    v.tSub = `${t.added} new opening${t.added === 1 ? '' : 's'} so far · running for ${clock(t.elapsed + since)}. Keep this tab open until it finishes.`;
+    v.tBar = Math.max(2, Math.round((t.done / Math.max(1, t.total)) * 100));
+  }
+  const sig = [!!runs.web, !!runs.targets, runNote].join('|');
+  if (sig !== runSig) {
+    runSig = sig;
+    bar.textContent = '';
+    const box = (p, ...extra) => el('div', { class: 'run' },
+      el('div', { class: 'run-top' }, el('span', { class: 'spin' }), el('b', { 'data-k': p + 'Title' }), el('span', { class: 'grow' }), el('span', { class: 'muted small', 'data-k': p + 'Left' }), ...extra),
+      el('div', { class: 'run-sub', 'data-k': p + 'Sub' }),
+      el('div', { class: 'bar' }, el('i', { 'data-k': p + 'Bar' })));
+    if (runs.web) bar.append(box('w'));
+    if (runs.targets) bar.append(box('t', el('button', { onclick: stopTargets }, 'Stop')));
+    if (runNote) bar.append(el('div', { class: 'run' }, el('div', { class: 'run-top' }, el('span', { class: 'err' }, runNote), el('span', { class: 'grow' }), el('button', { onclick: () => { runNote = ''; drawRuns(); } }, 'Dismiss'))));
+    bar.hidden = !bar.childElementCount;
+  }
+  for (const n of bar.querySelectorAll('[data-k]')) {
+    const val = v[n.dataset.k];
+    if (n.dataset.k.endsWith('Bar')) n.style.width = val + '%';
+    else if (n.textContent !== val) n.textContent = val;
+  }
+  const set = (id, on, idle, busy) => { const n = $(id); if (!n) return; n.disabled = on; n.classList.toggle('busy', on); const lab = n.querySelector('.lab'); if (lab) lab.textContent = on ? busy : idle; };
+  set('btnFind', !!runs.web, 'Search the web', 'Searching…');
+  set('btnTargets', !!runs.targets, 'Check target companies', 'Checking…');
+  set('tCheck', !!runs.targets, 'Check all companies', 'Checking…');
 }
+
+async function searchWeb() {
+  if (runs.web) return;
+  await syncRuns();
+  if (runs.web) { toast('A web search is already running'); return; }
+  runs.web = { step: 'web', elapsed: 0, estimate: 100 }; runsAt = Date.now(); webMine = true; drawRuns();
+  setTimeout(syncRuns, 1500); // pick up the server's own time estimate
+  try {
+    const r = await api('me.php', { action: 'find_jobs' });
+    setRuns(r.runs);
+    toast(`Web search finished: ${r.web} new from the web, ${r.careers} from company pages`);
+    await load().catch(() => {});
+  } catch (e) {
+    if (e.status === 409) { setRuns(e.data.runs); toast('A web search is already running'); }
+    else { await syncRuns(); if (!runs.web) { runNote = 'Web search stopped: ' + e.message; drawRuns(); } }
+  }
+  webMine = false;
+}
+
 async function checkAllTargets() {
-  if (run.on) return;
+  await syncRuns();
+  if (runs.targets) { toast('A company check is already running'); driveTargets(); return; }
   const m = await api('me.php');
   const total = m.targets.total;
   if (!total) { toast('Add companies to your target list first'); return; }
   const batches = Math.ceil(total / 8);
   if (!confirm(`Check all ${total} target companies now?\n\nThis takes about ${Math.max(1, Math.round(batches * 1.1))} minutes and costs roughly $${(batches * 0.1).toFixed(2)} in AI usage. Keep this tab open until it finishes.`)) return;
-  Object.assign(run, { on: true, stop: false, done: 0, total, added: 0 });
-  let fails = 0;
-  for (let i = 0; i < batches && !run.stop; i++) {
-    run.text = `Checking companies… ${run.done} of ${total} done, ${run.added} new openings so far.`;
-    runStatus();
+  runs.targets = { total, done: 0, added: 0, elapsed: 0, remaining: batches * 65, busy: true }; runsAt = Date.now(); runNote = ''; drawRuns();
+  driveTargets(true);
+}
+
+// Sends one batch after another until the server says the list is done or the run was stopped.
+async function driveTargets(start) {
+  if (driving) return;
+  driving = true;
+  let fails = 0, last = null;
+  for (;;) {
     try {
-      const r = await api('me.php', { action: 'check_targets' });
-      run.done = Math.min(total, run.done + r.checked.length);
-      run.added += r.added;
-      fails = 0;
+      const r = await api('me.php', { action: 'check_targets', start: !!start });
+      start = false; fails = 0; last = r;
+      setRuns(r.runs);
+      if (r.finished) break;
     } catch (e) {
-      if (/cap|limit/i.test(e.message) || ++fails >= 3) { run.text = 'Stopped: ' + e.message; break; }
-      i--;
+      start = false;
+      if (e.status === 409 && e.data.busy) { setRuns(e.data.runs); await sleep(6000); await syncRuns(); if (!runs.targets) break; continue; }
+      if (e.status === 409) { setRuns(e.data.runs); break; }
+      if (e.status === 402 || e.status === 400 || ++fails >= 3) { await api('me.php', { action: 'stop_targets' }).catch(() => {}); runNote = 'Company check stopped: ' + e.message; await syncRuns(); break; }
+      await sleep(4000);
     }
   }
-  const stopped = run.stop || run.text.startsWith('Stopped');
-  run.on = false;
-  if (!run.text.startsWith('Stopped')) run.text = '';
-  runStatus();
-  toast(`${stopped ? 'Stopped after' : 'Checked'} ${run.done} companies, ${run.added} new openings`);
+  driving = false;
+  drawRuns();
+  if (last) toast(`${last.stopped ? 'Stopped after' : 'Checked'} ${last.done} companies, ${last.added} new openings`);
   await load().catch(() => {});
-  scoreLoop();
   if (!$('v-targets').hidden) renderTargets().catch(() => {});
+}
+
+async function stopTargets() {
+  try { setRuns((await api('me.php', { action: 'stop_targets' })).runs); toast('Stopping. The batch in progress will still finish.'); } catch (e) { toast(e.message); }
 }
 
 let tFilter = { chance: 'all', hires: 'all', q: '' };
@@ -478,9 +553,7 @@ async function renderTargets() {
     el('div', { class: 'actions' }, el('button', { class: 'dark', onclick: async () => {
       try { await api('me.php', { action: 'save_targets', targets: editor.value }); toast('List saved'); renderTargets(); } catch (e) { msg.textContent = e.message; }
     } }, 'Save list')));
-  msg.id = 'tMsg';
-  const check = el('button', { class: 'dark', id: 'tCheck', onclick: () => checkAllTargets().catch((e) => toast(e.message)) }, 'Check all companies');
-  const stop = el('button', { id: 'tStop', hidden: true, onclick: () => { run.stop = true; run.text = 'Stopping after the current batch…'; runStatus(); } }, 'Stop');
+  const check = el('button', { class: 'dark', id: 'tCheck', onclick: () => checkAllTargets().catch((e) => toast(e.message)) }, el('span', { class: 'lab' }, 'Check all companies'));
   const body = el('div', {});
   const draw = () => {
     const q = tFilter.q.toLowerCase();
@@ -504,7 +577,7 @@ async function renderTargets() {
   root.textContent = '';
   root.append(
     pageHead('Target companies', 'Checked for openings that fit your resume only when you press the button. Ratings are the AI’s estimate from what it found on the web.',
-      el('button', { onclick: () => { editBox.hidden = !editBox.hidden; } }, 'Edit list'), stop, check),
+      el('button', { onclick: () => { editBox.hidden = !editBox.hidden; } }, 'Edit list'), check),
     el('div', { class: 'stats' },
       el('div', { class: 'stat' }, el('b', {}, String(t.total)), el('span', {}, 'companies on your list')),
       el('div', { class: 'stat' }, el('b', {}, String(t.checked)), el('span', {}, 'checked so far')),
@@ -518,7 +591,7 @@ async function renderTargets() {
       msg),
     body);
   draw();
-  runStatus();
+  drawRuns();
 }
 
 // ---------- Admin ----------
@@ -563,17 +636,21 @@ if ($('list')) {
   $('dlgCopy').addEventListener('click', async () => { try { await navigator.clipboard.writeText($('dlgBody').value); toast('Copied'); } catch { $('dlgMsg').textContent = 'Could not copy.'; } });
   $('dlgClose').addEventListener('click', async () => { await saveDraft().catch(() => {}); $('dlg').close(); cur = null; render(); });
   $('dlgGo').addEventListener('click', () => go().catch((e) => { $('dlgMsg').textContent = e.message; }));
-  $('btnFind').addEventListener('click', async () => {
-    $('btnFind').disabled = true;
-    $('msg').textContent = 'Searching the web and your company career boards… this can take a minute or two.';
-    try { const r = await api('me.php', { action: 'find_jobs' }); $('msg').textContent = ''; toast(`Found ${r.web} new from web search and ${r.careers} from company pages`); await load(); }
-    catch (e) { $('msg').textContent = e.message; }
-    $('btnFind').disabled = false;
-  });
+  $('btnFind').addEventListener('click', () => searchWeb().catch((e) => toast(e.message)));
   $('btnTargets').addEventListener('click', () => checkAllTargets().catch((e) => toast(e.message)));
   $('fTag').addEventListener('input', () => { if (['not_fit', 'all'].includes($('fTag').value) && !loadedAll) load().catch(() => {}); else render(); });
   for (const id of ['q', 'fStatus', 'fSource']) $(id).addEventListener('input', render);
   if (!TABS.some(([id]) => id === tab)) tab = 'all';
+  // Show any run already going (after a refresh, or started in another tab) and keep it moving.
+  syncRuns().then(() => { if (runs.targets) driveTargets(); });
+  setInterval(drawRuns, 1000);
+  setInterval(async () => {
+    if (document.hidden || (!runs.web && !runs.targets)) return;
+    const had = !!runs.web;
+    await syncRuns();
+    if (had && !runs.web && !webMine) { toast('Web search finished'); load().catch(() => {}); }
+    if (runs.targets && !driving) driveTargets();
+  }, 6000);
   window.addEventListener('hashchange', route);
   route();
   api('me.php').then((m) => {
