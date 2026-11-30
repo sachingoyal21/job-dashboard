@@ -21,18 +21,21 @@ if ($u && $_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 ?><!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex, nofollow"><title>Join the job dashboard</title><link rel="stylesheet" href="assets/app.css?v=3"></head>
-<body>
-<form class="login" method="post" autocomplete="off">
-  <h1>Job dashboard</h1>
+<meta name="robots" content="noindex, nofollow"><title>Join the job dashboard</title><link rel="stylesheet" href="assets/app.css?v=6"></head>
+<body class="auth">
+<div class="login">
+  <div class="brand">Job dashboard</div>
+  <h1>Create your account</h1>
+  <form class="card" method="post" autocomplete="off">
   <?php if (!$u): ?>
     <p class="err">This invite link is not valid any more. Ask for a new one.</p>
   <?php else: ?>
-    <p class="muted">Welcome, <?= htmlspecialchars($u['name'] ?: $u['username']) ?>. Your username is <b><?= htmlspecialchars($u['username']) ?></b>. Choose a password.</p>
+    <p class="muted">Welcome, <?= htmlspecialchars($u['name'] ?: $u['username']) ?>. Your username is <b><?= htmlspecialchars($u['username']) ?></b>.</p>
     <input type="hidden" name="code" value="<?= htmlspecialchars($code) ?>">
-    <input type="password" name="password" placeholder="New password (8+ characters)" minlength="8" required autofocus>
-    <button class="primary">Create my account</button>
+    <label>Choose a password<input type="password" name="password" placeholder="8 or more characters" minlength="8" required autofocus></label>
     <?php if ($msg): ?><p class="err"><?= htmlspecialchars($msg) ?></p><?php endif; ?>
+    <button class="dark">Create my account</button>
   <?php endif; ?>
-</form>
+  </form>
+</div>
 </body></html>

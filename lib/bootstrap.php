@@ -65,7 +65,8 @@ function migrate(PDO $pdo): void
     $tail = $mysql ? ' DEFAULT CHARSET=utf8mb4' : '';
     $pdo->exec('CREATE TABLE IF NOT EXISTS meta (k VARCHAR(40) NOT NULL PRIMARY KEY, v TEXT)' . $tail);
     $ver = (int) $pdo->query("SELECT v FROM meta WHERE k = 'schema'")->fetchColumn();
-    if ($ver >= 4) return;
+    if ($ver >= 5) return;
+    if ($ver >= 4) { migrate_v5($pdo); return; }
     if ($ver >= 3) { migrate_v4($pdo, $tail); return; }
     if ($ver >= 2) { migrate_v3($pdo, $tail); return; }
 
@@ -193,6 +194,17 @@ function migrate_v4(PDO $pdo, string $tail): void
     try { $pdo->exec('CREATE INDEX targets_user ON targets (user_id, last_checked)'); } catch (Throwable $e) { /* already there */ }
     $pdo->exec("DELETE FROM meta WHERE k = 'schema'");
     $pdo->exec("INSERT INTO meta (k, v) VALUES ('schema', '4')");
+    migrate_v5($pdo);
+}
+
+/** Per-company findings from the target check: does it hire fitting roles here, which ones, and how realistic it is. */
+function migrate_v5(PDO $pdo): void
+{
+    foreach (['hires_here VARCHAR(10)', 'roles_seen VARCHAR(255)', 'chance VARCHAR(10)', 'why VARCHAR(255)'] as $col) {
+        try { $pdo->exec('ALTER TABLE targets ADD COLUMN ' . $col); } catch (Throwable $e) { /* already there */ }
+    }
+    $pdo->exec("DELETE FROM meta WHERE k = 'schema'");
+    $pdo->exec("INSERT INTO meta (k, v) VALUES ('schema', '5')");
 }
 
 // ---------- HTTP helpers ----------

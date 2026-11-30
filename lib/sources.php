@@ -124,7 +124,12 @@ function targets_jobs(array $user, int $n = 8): array
         . "(for example \"<company> careers <city> product manager\"; vary the role words to what the resume supports). One or two searches per company. "
         . "Report an opening ONLY if the result is that company's own careers site or its applicant-tracking page for one specific job, in a matching location. "
         . "No job boards or aggregators. At most 2 openings per company; skip a company where you find nothing suitable.\n\n"
-        . "Return each opening in this exact form, and nothing else:\n<job>\ntitle: \ncompany: (the name exactly as in the list above)\nlocation: \nposted: (a date or \"3 days ago\" if the page shows it, otherwise the single word unknown)\nurl: \nabout: (2-4 sentences on responsibilities and requirements, from the page)\n</job>";
+        . "Return each opening in this exact form:\n<job>\ntitle: \ncompany: (the name exactly as in the list above)\nlocation: \nposted: (a date or \"3 days ago\" if the page shows it, otherwise the single word unknown)\nurl: \nabout: (2-4 sentences on responsibilities and requirements, from the page)\n</job>\n\n"
+        . "Then, for EVERY company in the list, one block in this exact form:\n<company>\nname: (exactly as in the list above)\n"
+        . "hires_here: (yes if your results show product, program, AI or similar roles the candidate fits at this company in these locations, on any site; no if they show roles here but none of that kind; unclear if you found nothing either way)\n"
+        . "roles: (up to 3 role titles you saw for these locations, comma separated, or the words none seen)\n"
+        . "chance: (reach, match or safe: how realistic this company is for this candidate, weighing seniority, domain overlap and how selective it is known to be)\n"
+        . "why: (one short sentence giving the main reason for that rating)\n</company>\nNothing else.";
     $tools = [['type' => 'web_search_20250305', 'name' => 'web_search', 'max_uses' => count($batch) + 3,
         'blocked_domains' => ['linkedin.com', 'naukri.com', 'jooble.org', 'talent.com', 'jobrapido.com', 'glassdoor.co.in', 'indeed.com']]];
     $raw = claude($user, 'websearch', $system, $ask, 10000, $tools);
@@ -132,6 +137,18 @@ function targets_jobs(array $user, int $n = 8): array
     $pdo = db();
     $upd = $pdo->prepare('UPDATE targets SET last_checked = ?, found = found + ? WHERE id = ?');
     $names = [];
+    $note = $pdo->prepare('UPDATE targets SET hires_here = ?, roles_seen = ?, chance = ?, why = ? WHERE id = ?');
+    preg_match_all('~<company>(.*?)</company>~s', $raw, $cm);
+    foreach ($cm[1] as $block) {
+        $f = [];
+        foreach (['name', 'hires_here', 'roles', 'chance', 'why'] as $k) $f[$k] = preg_match('~^\s*' . $k . ':\s*(.+)$~im', $block, $mm) ? trim($mm[1]) : '';
+        foreach ($batch as $t) {
+            if (mb_strtolower($t['name']) !== mb_strtolower($f['name'])) continue;
+            $hires = in_array(strtolower($f['hires_here']), ['yes', 'no'], true) ? strtolower($f['hires_here']) : 'unclear';
+            $chance = in_array(strtolower($f['chance']), ['reach', 'match', 'safe'], true) ? strtolower($f['chance']) : '';
+            $note->execute([$hires, cut($f['roles'], 250), $chance, cut($f['why'], 250), $t['id']]);
+        }
+    }
     foreach ($batch as $t) {
         $hits = count(array_filter($companies, fn($c) => $c !== '' && (stripos($t['name'], $c) !== false || stripos($c, mb_strtolower(preg_replace('/\s*\(.*$/', '', $t['name']))) !== false)));
         $upd->execute([now(), $hits, $t['id']]);
@@ -175,13 +192,15 @@ function save_targets(array $user, $input): int
 
 function targets_summary(array $user): array
 {
-    $st = db()->prepare('SELECT name, info, priority, last_checked, found FROM targets WHERE user_id = ? ORDER BY priority DESC, name ASC');
+    $st = db()->prepare('SELECT name, info, priority, last_checked, found, hires_here, roles_seen, chance, why FROM targets WHERE user_id = ? ORDER BY priority DESC, name ASC');
     $st->execute([$user['id']]);
     $rows = $st->fetchAll();
     $label = [3 => 'High', 2 => 'Medium', 1 => 'Low'];
     return ['total' => count($rows), 'checked' => count(array_filter($rows, fn($r) => $r['last_checked'] !== null)),
         'with_jobs' => count(array_filter($rows, fn($r) => (int) $r['found'] > 0)),
-        'lines' => array_map(fn($r) => $r['name'] . ' | ' . $r['info'] . ' | ' . ($label[(int) $r['priority']] ?? 'Medium'), $rows)];
+        'lines' => array_map(fn($r) => $r['name'] . ' | ' . $r['info'] . ' | ' . ($label[(int) $r['priority']] ?? 'Medium'), $rows),
+        'rows' => array_map(fn($r) => ['name' => $r['name'], 'info' => $r['info'], 'priority' => (int) $r['priority'], 'checked' => $r['last_checked'] !== null, 'found' => (int) $r['found'], 'hires_here' => $r['hires_here'],
+            'roles_seen' => $r['roles_seen'], 'chance' => $r['chance'], 'why' => $r['why']], $rows)];
 }
 
 /**

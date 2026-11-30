@@ -34,6 +34,7 @@ if ($action === 'accept_risk') {
     $pdo->prepare('UPDATE users SET password_hash = ? WHERE id = ?')->execute([password_hash((string) $b['password'], PASSWORD_DEFAULT), $user['id']]);
 } elseif ($action === 'save_targets') {
     save_targets($user, $b['targets'] ?? '');
+    if (!empty($b['recheck'])) db()->prepare('UPDATE targets SET last_checked = NULL WHERE user_id = ?')->execute([$user['id']]);
 } elseif (in_array($action, ['build_profile', 'find_jobs', 'extract_resume', 'retarget', 'suggest_watchlist', 'check_targets'], true)) {
     if (!ai_ready()) json_out(['error' => 'The AI key is not set on the server yet.'], 400);
     if ($action !== 'extract_resume' && trim((string) $user['resume_text']) === '') json_out(['error' => 'Add your resume and save it first.'], 400);

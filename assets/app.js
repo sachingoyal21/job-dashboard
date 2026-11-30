@@ -18,6 +18,32 @@ function el(tag, attrs = {}, ...kids) {
   for (const k of kids.flat()) if (k !== null && k !== undefined && k !== '' && k !== false) e.append(k);
   return e;
 }
+const ICONS = {
+  chev: 'M6 9l6 6 6-6', inbox: 'M22 12h-6l-2 3h-4l-2-3H2M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11',
+  building: 'M3 21h18M5 21V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16M9 7h1M14 7h1M9 11h1M14 11h1M9 15h1M14 15h1'
+};
+function icon(name) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', 'i'); svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('d', ICONS[name]);
+  svg.append(path);
+  return svg;
+}
+let toastTimer = null;
+function toast(text) {
+  const t = $('toast');
+  t.textContent = text;
+  t.classList.add('on');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('on'), 3200);
+}
+function emptyState(ico, title, text) {
+  return el('div', { class: 'empty' }, el('div', { class: 'ico' }, icon(ico)), el('h2', {}, title), el('p', {}, text));
+}
+function pageHead(title, sub, ...right) {
+  return el('div', { class: 'head' }, el('div', {}, el('h1', {}, title), el('p', {}, sub)), el('div', { class: 'grow' }), ...right);
+}
 const safeUrl = (u) => (typeof u === 'string' && /^https?:\/\//i.test(u) ? u : '');
 const link = (u, text, cls = 'btn') => (safeUrl(u) ? el('a', { class: cls, href: safeUrl(u), target: '_blank', rel: 'noopener noreferrer' }, text) : null);
 
@@ -65,6 +91,7 @@ function expLabel(j) {
 async function setStatus(j, status) {
   await api('update.php', { id: j.id, status });
   j.status = status;
+  toast(`Marked "${STATUSES[status]}"`);
   render();
 }
 
@@ -74,62 +101,83 @@ async function showText(j, pre) {
   try { pre.textContent = (await api('jobs.php?id=' + encodeURIComponent(j.id))).post_text || ''; pre.dataset.loaded = '1'; } catch (e) { pre.textContent = e.message; }
 }
 
-async function showPoints(j, box, redo) {
-  box.hidden = false;
-  box.textContent = 'Writing resume points for this job…';
-  try {
-    let points = '';
-    if (!redo && j.has_points) points = (await api('jobs.php?id=' + encodeURIComponent(j.id))).resume_points || '';
-    if (!points) { points = (await api('draft.php', { id: j.id, type: 'points' })).points; j.has_points = 1; }
+function pointsBox(j) {
+  const box = el('div', { class: 'points' });
+  const fill = (points) => {
     box.textContent = '';
     box.append(el('pre', {}, points), el('div', { class: 'actions' },
-      el('button', { onclick: () => navigator.clipboard.writeText(points).catch(() => {}) }, 'Copy'),
-      el('button', { onclick: () => showPoints(j, box, true) }, 'Write again')));
-  } catch (e) { box.textContent = e.message; }
+      el('button', { onclick: () => navigator.clipboard.writeText(points).then(() => toast('Copied'), () => {}) }, 'Copy'),
+      el('button', { onclick: () => { j._points = null; j.has_points = 0; j._wantPoints = true; render(); } }, 'Write again')));
+  };
+  if (j._points) { fill(j._points); return box; }
+  box.textContent = j.has_points ? 'Loading…' : 'Writing resume points for this job… about 15 seconds.';
+  (async () => {
+    try {
+      let points = j.has_points ? (await api('jobs.php?id=' + encodeURIComponent(j.id))).resume_points || '' : '';
+      if (!points) { points = (await api('draft.php', { id: j.id, type: 'points' })).points; j.has_points = 1; }
+      j._points = points;
+      fill(points);
+    } catch (e) { box.textContent = e.message; }
+  })();
+  return box;
 }
 
-function card(j) {
-  const scored = j.ai_done === 1;
-  const c = el('div', { class: 'card' }, el('div', { class: 'top' },
-    scored && j.match_score !== null ? el('span', { class: 'score ' + j.tag }, j.match_score + '%') : null,
-    el('span', { class: 'tag ' + (scored ? j.tag : 'none') }, scored ? (TAGS[j.tag] || j.tag) : (j.ai_done === -1 ? 'AI could not read' : 'AI is reading')),
-    el('span', { class: 'role' }, scored ? (j.role || 'Role not stated') : (j.author || 'Post')),
-    scored && j.company ? el('span', {}, '· ' + j.company) : null));
-  if (scored) {
-    c.append(el('div', { class: 'facts' },
-      el('span', { class: 'chip' }, expLabel(j)),
-      el('span', { class: 'chip' }, j.location_text || 'Location not stated'),
-      j.work_mode && j.work_mode !== 'unknown' ? el('span', { class: 'chip' }, j.work_mode) : null,
-      j.reasons.filter((r) => !/match \d+%/.test(r) || r.startsWith('✗')).map((r) => el('span', { class: 'chip' }, r))));
-    if (j.summary) c.append(el('div', { class: 'summary' }, j.summary));
-    if (j.strengths.length || j.gaps.length) {
-      c.append(el('div', { class: 'fitgrid' },
-        j.strengths.length ? el('div', {}, el('b', {}, 'Fits'), el('ul', {}, j.strengths.map((s) => el('li', {}, s)))) : null,
-        j.gaps.length ? el('div', {}, el('b', {}, 'Gaps'), el('ul', {}, j.gaps.map((s) => el('li', {}, s)))) : null));
-    }
-  }
-  c.append(el('div', { class: 'by' },
-    `${SOURCES[j.source] || j.source}${j.author ? ' · ' + j.author : ''}${j.posted_ago ? ' · posted ' + j.posted_ago : ''} · collected ${(j.captured_at || '').slice(0, 10)}` + (j.apply_email ? ` · ${j.apply_email}` : '')));
-  const pre = el('pre', {});
-  c.append(el('details', { class: 'full', ontoggle: (e) => { if (e.target.open) showText(j, pre); } }, el('summary', {}, 'Read full post'), pre));
+let openId = null;
 
-  const points = el('div', { class: 'points', hidden: true });
-  const a = el('div', { class: 'actions' });
-  if (scored && tab === 'mail') a.append(el('button', { class: 'primary', onclick: () => openDraft(j, 'email') }, j.has_draft ? 'Open email draft' : 'Draft email'));
-  if (scored && tab === 'dm') a.append(el('button', { class: 'primary', onclick: () => openDraft(j, 'dm') }, j.has_dm ? 'Open DM draft' : 'Draft DM'));
-  if (scored && tab === 'link') a.append(link(j.apply_link, 'Open apply link', 'btn primary'));
-  if (scored) a.append(el('button', { onclick: () => showPoints(j, points, false) }, 'Resume points'));
-  a.append(link(j.url, ['web', 'careers', 'target'].includes(j.source) ? 'Open job page' : 'Open post'));
-  if (!j.url) a.append(link(j.author_url, 'Poster profile'));
-  a.append(el('select', { onchange: (e) => setStatus(j, e.target.value) },
-    Object.entries(STATUSES).map(([v, t]) => el('option', { value: v, selected: v === j.status }, t))));
-  if (OPEN.includes(j.status)) {
-    a.append(el('button', { onclick: () => setStatus(j, 'applied') }, 'Mark applied'), el('button', { onclick: () => setStatus(j, 'skipped') }, 'Skip'));
+function detail(j) {
+  const scored = j.ai_done === 1;
+  const d = el('div', { class: 'detail' });
+  if (scored) {
+    if (j.summary) d.append(el('div', { class: 'summary' }, j.summary));
+    if (j.strengths.length || j.gaps.length) {
+      d.append(el('div', { class: 'fitgrid' },
+        j.strengths.length ? el('div', {}, el('b', {}, 'Fits'), el('ul', {}, j.strengths.map((x) => el('li', {}, x)))) : null,
+        j.gaps.length ? el('div', {}, el('b', {}, 'Gaps'), el('ul', {}, j.gaps.map((x) => el('li', {}, x)))) : null));
+    }
+    d.append(el('div', { class: 'chips' }, j.reasons.map((r) => el('span', { class: 'chip' }, r))));
   }
-  a.append(el('input', { class: 'notes', type: 'text', placeholder: 'Notes', value: j.notes || '',
-    onchange: async (e) => { j.notes = e.target.value; await api('update.php', { id: j.id, notes: j.notes }); } }));
-  c.append(a, points);
-  return c;
+  d.append(el('div', { class: 'muted small' },
+    `${j.author ? 'Posted by ' + j.author + ' · ' : ''}collected ${(j.captured_at || '').slice(0, 10)}` + (j.apply_email ? ` · ${j.apply_email}` : '')));
+  const pre = el('pre', {});
+  d.append(el('details', { class: 'full', ontoggle: (e) => { if (e.target.open) showText(j, pre); } }, el('summary', {}, 'Read the full post'), pre));
+  const a = el('div', { class: 'actions' });
+  if (scored) a.append(el('button', { onclick: () => { j._wantPoints = true; render(); } }, 'Tailor resume points'));
+  const jobLink = link(j.url, ['web', 'careers', 'target'].includes(j.source) ? 'Open job page' : 'Open post') || link(j.author_url, 'Poster profile');
+  if (jobLink) a.append(jobLink);
+  if (OPEN.includes(j.status)) a.append(el('button', { onclick: () => setStatus(j, 'applied') }, 'Mark applied'), el('button', { onclick: () => setStatus(j, 'skipped') }, 'Skip'));
+  a.append(el('input', { class: 'notes', type: 'text', placeholder: 'Add a note', value: j.notes || '', 'aria-label': 'Notes',
+    onchange: async (e) => { j.notes = e.target.value; await api('update.php', { id: j.id, notes: j.notes }); toast('Note saved'); } }));
+  d.append(a);
+  if (j._wantPoints || j._points) d.append(pointsBox(j));
+  return d;
+}
+
+function row(j) {
+  const scored = j.ai_done === 1;
+  const open = openId === j.id;
+  let primary = null;
+  if (scored && tab === 'mail') primary = el('button', { class: 'dark', onclick: () => openDraft(j, 'email') }, j.has_draft ? 'Open draft' : 'Draft email');
+  if (scored && tab === 'dm') primary = el('button', { class: 'dark', onclick: () => openDraft(j, 'dm') }, j.has_dm ? 'Open draft' : 'Draft message');
+  if (scored && tab === 'link') primary = link(j.apply_link, 'Apply', 'btn dark');
+  const sub = el('div', { class: 'row-sub' },
+    el('span', { class: 'pill ' + (scored ? j.tag : '') }, scored ? (TAGS[j.tag] || j.tag) : (j.ai_done === -1 ? 'AI could not read' : 'AI is reading')));
+  if (scored) sub.append(el('span', {}, expLabel(j)), el('span', { class: 'dot' }, j.location_text || 'Location not stated'));
+  sub.append(el('span', { class: 'dot' }, SOURCES[j.source] || j.source));
+  if (j.posted_ago && j.posted_ago !== 'unknown') sub.append(el('span', { class: 'dot' }, 'posted ' + j.posted_ago));
+  if (!OPEN.includes(j.status)) sub.append(el('span', { class: 'pill' }, STATUSES[j.status]));
+  const head = el('div', { class: 'row-head', onclick: () => { openId = open ? null : j.id; render(); } },
+    el('div', { class: 'score ' + (scored ? j.tag : '') }, scored && j.match_score !== null ? j.match_score + '%' : '…'),
+    el('div', { class: 'row-main' },
+      el('div', { class: 'row-title' }, scored ? (j.role || 'Role not stated') : (j.author || 'Post'), scored && j.company ? el('span', { class: 'muted' }, ' · ' + j.company) : null),
+      sub),
+    el('div', { class: 'row-actions', onclick: (e) => e.stopPropagation() },
+      primary,
+      el('select', { 'aria-label': 'Status', onchange: (e) => setStatus(j, e.target.value) },
+        Object.entries(STATUSES).map(([v, t]) => el('option', { value: v, selected: v === j.status }, t))),
+      el('button', { class: 'ghost sq', 'aria-label': open ? 'Hide details' : 'Show details', onclick: () => { openId = open ? null : j.id; render(); } }, icon('chev'))));
+  const r = el('div', { class: 'row' + (open ? ' open' : '') }, head);
+  if (open) r.append(detail(j));
+  return r;
 }
 
 function render() {
@@ -144,10 +192,16 @@ function render() {
     (TAG_ORDER[x.tag] ?? 9) - (TAG_ORDER[y.tag] ?? 9) || (y.match_score || 0) - (x.match_score || 0) || String(y.captured_at).localeCompare(String(x.captured_at)));
   const list = $('list');
   list.textContent = '';
-  if (!rows.length) list.append(el('div', { class: 'empty' }, jobs.length ? 'Nothing here with these filters.' : 'No job posts yet. Run the extension on LinkedIn, or press "Find jobs on the web".'));
-  for (const j of rows.slice(0, 200)) list.append(card(j));
+  if (!rows.length) {
+    list.append(jobs.length
+      ? emptyState('inbox', 'Nothing here', 'No jobs match this tab and these filters. Try another tab or widen the filters.')
+      : emptyState('inbox', 'No jobs yet', 'Run the extension on LinkedIn, or press "Find jobs on the web" to search for recent openings.'));
+  } else {
+    list.append(el('div', { class: 'listbox' }, rows.slice(0, 200).map(row)));
+  }
   const c = (t) => counts[t] || 0;
-  $('stats').textContent = `${c('best_fit')} best · ${c('close_fit')} close · ${c('maybe_fit')} maybe · ${c('not_fit')} not a fit` + (pending ? ` · AI is reading ${pending}` : '');
+  $('stats').textContent = `${c('best_fit')} best fit · ${c('close_fit')} close · ${c('maybe_fit')} maybe · ${c('not_fit')} not a fit` + (pending ? ` · AI is reading ${pending}` : '');
+  $('navJobs').textContent = String(c('best_fit') + c('close_fit') + c('maybe_fit'));
 }
 
 async function load() {
@@ -318,22 +372,11 @@ async function renderSettings() {
     } catch (e) { msg.textContent = e.message; }
   };
 
-  const tg = me.targets || { total: 0, checked: 0, with_jobs: 0, lines: [] };
-  const fTargets = el('textarea', { rows: 10, placeholder: 'One company per line: Company | note | High, Medium or Low' }, tg.lines.join('\n'));
-  const tMsg = el('span', { class: 'muted' }, `${tg.total} companies · ${tg.checked} checked so far · openings found at ${tg.with_jobs}`);
-  const targetsPanel = el('div', { class: 'panel' }, el('h2', {}, 'Target companies'),
-    el('p', { class: 'muted' }, 'Every day the web search checks the next 16 companies on this list for openings that fit your resume and locations, highest priority first, then starts over. Results appear under the "Target company" source.'),
-    field('Companies', fTargets, 'One per line: Company | note | High, Medium or Low'),
-    el('div', { class: 'actions' },
-      el('button', { class: 'primary', onclick: async () => { tMsg.textContent = 'Saving…'; try { me = await api('me.php', { action: 'save_targets', targets: fTargets.value }); tMsg.textContent = `Saved. ${me.targets.total} companies on your list.`; } catch (e) { tMsg.textContent = e.message; } } }, 'Save list'),
-      el('button', { onclick: async () => { tMsg.textContent = 'Checking the next 8 companies… about a minute.'; try { const r = await api('me.php', { action: 'check_targets' }); tMsg.textContent = `Checked ${r.checked.join(', ')}. ${r.added} new openings added.`; } catch (e) { tMsg.textContent = e.message; } } }, 'Check the next 8 now'),
-      tMsg));
-
-  const ext = el('div', { class: 'panel' }, el('h2', {}, 'LinkedIn extension'));
+  const ext = el('div', { class: 'panel', id: 'p-ext' }, el('h2', {}, 'LinkedIn extension'), el('p', {}, 'Collects hiring posts from your feed and saved searches.'));
   if (me.risk_accepted) {
     ext.append(el('p', {}, 'Dashboard URL: ', el('code', {}, location.origin + location.pathname.replace(/\/[^/]*$/, ''))),
       el('p', {}, 'Extension token: ', el('code', {}, me.api_token)),
-      el('p', {}, el('a', { class: 'btn', href: 'assets/feed-job-collector-extension.zip' }, 'Download the extension'),
+      el('p', { style: 'margin-top:10px' }, el('a', { class: 'btn', href: 'assets/feed-job-collector-extension.zip' }, 'Download the extension'),
         ' Unzip it, open chrome://extensions, turn on Developer mode, press "Load unpacked" and pick the folder.'));
   } else {
     const ok = el('input', { type: 'checkbox' });
@@ -348,32 +391,94 @@ async function renderSettings() {
   const pwMsg = el('span', { class: 'muted' });
 
   root.textContent = '';
-  root.append(el('div', { class: 'settings' },
-    el('div', { class: 'panel' }, el('h2', {}, 'Your resume'),
-      el('p', { class: 'muted' }, 'Jobs are matched against this text, and drafts use only facts from it. Upload a PDF, Word or text file, or paste the text. Saving a changed resume rebuilds your profile, searches and watchlist, re-reads open jobs and clears old drafts.'),
+  const sections = [['p-resume', 'Resume'], ['p-rules', 'Matching rules'], ['p-sources', 'Job sources'], ['p-ext', 'LinkedIn extension'], ['p-account', 'Account']];
+  root.append(pageHead('Settings', 'Your resume, matching rules and where jobs come from.'), el('div', { class: 'settings-wrap' },
+    el('div', { class: 'subnav' }, sections.map(([id, label]) => el('a', { href: '#settings', onclick: (e) => { e.preventDefault(); document.getElementById(id).scrollIntoView({ behavior: 'smooth' }); } }, label))),
+    el('div', { class: 'settings' },
+    el('div', { class: 'panel', id: 'p-resume' }, el('h2', {}, 'Your resume'),
+      el('p', {}, 'Jobs are matched against this text, and drafts use only facts from it. Upload a PDF, Word or text file, or paste the text. Saving a changed resume rebuilds your profile, searches and watchlist, re-reads open jobs and clears old drafts.'),
       field('Name', f.name),
-      el('div', { class: 'actions' }, upload, el('button', { class: 'primary', onclick: () => upload.click() }, 'Upload resume'), el('button', { onclick: build }, 'Rebuild profile summary')),
+      el('div', { class: 'actions', style: 'margin-bottom:14px' }, upload, el('button', { class: 'dark', onclick: () => upload.click() }, 'Upload resume'), el('button', { onclick: build }, 'Rebuild profile summary')),
       field('Resume', f.resume),
       field('Profile summary', f.summary, 'Written by the AI from your resume. Edit freely.'),
       el('div', { class: 'three' }, field('Phone', f.phone), field('Email', f.email), field('LinkedIn', f.linkedin))),
-    el('div', { class: 'panel' }, el('h2', {}, 'Matching rules'),
+    el('div', { class: 'panel', id: 'p-rules' }, el('h2', {}, 'Matching rules'), el('p', {}, 'Jobs that break these rules are rejected whatever their match score.'),
       el('div', { class: 'three' }, field('Preferred locations', f.pref, 'Comma separated. Can reach Best fit.'), field('Also acceptable', f.ok, 'Capped at Close fit.'), field('Country', f.country)),
       el('label', { class: 'check' }, f.remote, ' Remote jobs are fine'),
       el('label', { class: 'check' }, f.six, ' Reject 6-day work weeks'),
       el('div', { class: 'three' }, field('Reject jobs asking less than (years)', f.expMin), field('Reject jobs asking more than (years)', f.expMax), field('Minimum match %', f.minMatch)),
       el('p', { class: 'muted' }, 'Jobs in any other city are rejected. A job passes experience unless its maximum is below your lower number or its minimum is above your upper number.')),
-    el('div', { class: 'panel' }, el('h2', {}, 'Where jobs come from'),
+    el('div', { class: 'panel', id: 'p-sources' }, el('h2', {}, 'Job sources'), el('p', {}, 'LinkedIn searches, the daily web search and company career boards.'),
       field('LinkedIn searches', f.searches, 'One per line, up to 6. The extension scrolls your feed first, then these.'),
       el('div', { class: 'three' }, field('Feed minutes', f.feedMin), field('Search minutes (total)', f.searchMin), el('span', {})),
       el('label', { class: 'check' }, f.web, ' Daily AI web search for recent openings'),
       field('Company watchlist', f.watch, 'Checked daily for new roles in your locations. One per line: greenhouse:slug Name, lever:slug Name or ashby:slug Name.'),
       el('div', { class: 'actions' }, el('button', { onclick: suggest }, 'Suggest companies for my profile'))),
-    el('div', { class: 'actions sticky' }, el('button', { class: 'primary', onclick: () => save(false) }, 'Save'), el('button', { onclick: () => save(true) }, 'Save and re-read open jobs'), msg),
-    targetsPanel,
+    el('div', { class: 'savebar' }, el('button', { class: 'dark', onclick: () => save(false) }, 'Save'), el('button', { onclick: () => save(true) }, 'Save and re-read open jobs'), msg),
     ext,
-    el('div', { class: 'panel' }, el('h2', {}, 'Account'),
-      el('p', { class: 'muted' }, `AI usage this month: $${me.month_cost.toFixed(2)}` + (me.cap_usd === null ? '' : ` of $${me.cap_usd.toFixed(0)}`)),
-      el('div', { class: 'actions' }, pw, el('button', { onclick: async () => { try { await api('me.php', { action: 'password', password: pw.value }); pw.value = ''; pwMsg.textContent = 'Password changed.'; } catch (e) { pwMsg.textContent = e.message; } } }, 'Change password'), pwMsg))));
+    el('div', { class: 'panel', id: 'p-account' }, el('h2', {}, 'Account'),
+      el('p', {}, `AI usage this month: $${me.month_cost.toFixed(2)}` + (me.cap_usd === null ? '' : ` of $${me.cap_usd.toFixed(0)}`)),
+      el('div', { class: 'actions' }, pw, el('button', { onclick: async () => { try { await api('me.php', { action: 'password', password: pw.value }); pw.value = ''; pwMsg.textContent = 'Password changed.'; } catch (e) { pwMsg.textContent = e.message; } } }, 'Change password'), pwMsg)))));
+}
+
+// ---------- Target companies ----------
+let tFilter = { chance: 'all', hires: 'all', q: '' };
+async function renderTargets() {
+  const root = $('v-targets');
+  if (!root.childElementCount) root.textContent = 'Loading…';
+  me = await api('me.php');
+  const t = me.targets;
+  $('navTargets').textContent = String(t.total);
+  const msg = el('span', { class: 'muted small' });
+  const editor = el('textarea', { rows: 12 }, t.lines.join('\n'));
+  const editBox = el('div', { hidden: true, style: 'margin-bottom:16px' },
+    field('Companies', editor, 'One per line: Company | note | High, Medium or Low. Removing a line removes the company.'),
+    el('div', { class: 'actions' }, el('button', { class: 'dark', onclick: async () => {
+      try { await api('me.php', { action: 'save_targets', targets: editor.value }); toast('List saved'); renderTargets(); } catch (e) { msg.textContent = e.message; }
+    } }, 'Save list')));
+  const check = el('button', { class: 'dark', onclick: async () => {
+    check.disabled = true;
+    msg.textContent = 'Checking the next 8 companies… about a minute.';
+    try { const r = await api('me.php', { action: 'check_targets' }); toast(`Checked ${r.checked.length} companies, ${r.added} new openings`); renderTargets(); }
+    catch (e) { msg.textContent = e.message; check.disabled = false; }
+  } }, 'Check the next 8 now');
+  const body = el('div', {});
+  const draw = () => {
+    const q = tFilter.q.toLowerCase();
+    const rows = t.rows.filter((r) => (tFilter.chance === 'all' || r.chance === tFilter.chance) && (tFilter.hires === 'all' || (r.hires_here || 'unchecked') === tFilter.hires)
+      && (!q || (r.name + ' ' + r.info + ' ' + (r.roles_seen || '')).toLowerCase().includes(q)));
+    const order = { safe: 0, match: 1, reach: 2 };
+    rows.sort((x, y) => (y.found - x.found) || ((order[x.chance] ?? 3) - (order[y.chance] ?? 3)) || (y.priority - x.priority) || x.name.localeCompare(y.name));
+    body.textContent = '';
+    if (!rows.length) { body.append(emptyState('building', t.total ? 'No companies match' : 'No target companies yet', t.total ? 'Change the filters to see more of your list.' : 'Press "Edit list" and add the companies you want checked every day.')); return; }
+    body.append(el('div', { class: 'tablebox' }, el('table', {},
+      el('tr', {}, ['Company', 'Your chances', 'Hires your kind of role here', 'Roles seen', 'Openings found'].map((h) => el('th', {}, h))),
+      rows.map((r) => el('tr', {},
+        el('td', { class: 'name' }, r.name, el('small', {}, r.info || '')),
+        el('td', {}, r.chance ? el('span', { class: 'pill ' + r.chance }, r.chance[0].toUpperCase() + r.chance.slice(1)) : el('span', { class: 'muted' }, r.checked ? 'Not rated' : 'Not checked yet'), r.why ? el('div', { class: 'muted small', style: 'margin-top:4px;max-width:300px' }, r.why) : null),
+        el('td', {}, r.hires_here ? el('span', { class: 'pill ' + r.hires_here }, { yes: 'Yes', no: 'No', unclear: 'Unclear' }[r.hires_here]) : el('span', { class: 'muted' }, '–')),
+        el('td', { style: 'max-width:260px' }, r.roles_seen && !/^none/i.test(r.roles_seen) ? r.roles_seen : el('span', { class: 'muted' }, r.checked ? 'None seen' : '–')),
+        el('td', {}, r.found ? el('a', { href: '#jobs', onclick: () => { $('fSource').value = 'target'; $('q').value = r.name.replace(/\s*\(.*$/, ''); } }, `${r.found} in Jobs`) : el('span', { class: 'muted' }, '0')))))));
+  };
+  const sel = (key, opts) => el('select', { onchange: (e) => { tFilter[key] = e.target.value; draw(); } }, opts.map(([v, l]) => el('option', { value: v, selected: tFilter[key] === v }, l)));
+  const n = (f) => t.rows.filter(f).length;
+  root.textContent = '';
+  root.append(
+    pageHead('Target companies', 'Checked for openings that fit your resume, 16 companies a day. Ratings are the AI’s estimate from what it found on the web.',
+      el('button', { onclick: () => { editBox.hidden = !editBox.hidden; } }, 'Edit list'), check),
+    el('div', { class: 'stats' },
+      el('div', { class: 'stat' }, el('b', {}, String(t.total)), el('span', {}, 'companies on your list')),
+      el('div', { class: 'stat' }, el('b', {}, String(t.checked)), el('span', {}, 'checked so far')),
+      el('div', { class: 'stat' }, el('b', {}, String(n((r) => r.hires_here === 'yes'))), el('span', {}, 'hire your kind of role here')),
+      el('div', { class: 'stat' }, el('b', {}, String(n((r) => r.chance === 'match' || r.chance === 'safe'))), el('span', {}, 'rated match or safe'))),
+    editBox,
+    el('div', { class: 'filters' },
+      el('input', { type: 'search', placeholder: 'Search company or role', value: tFilter.q, oninput: (e) => { tFilter.q = e.target.value; draw(); } }),
+      sel('chance', [['all', 'Any chance'], ['safe', 'Safe'], ['match', 'Match'], ['reach', 'Reach']]),
+      sel('hires', [['all', 'Hiring here: any'], ['yes', 'Yes'], ['no', 'No'], ['unclear', 'Unclear'], ['unchecked', 'Not checked yet']]),
+      msg),
+    body);
+  draw();
 }
 
 // ---------- Admin ----------
@@ -381,48 +486,47 @@ async function renderAdmin() {
   const root = $('v-admin');
   root.textContent = 'Loading…';
   const d = await api('admin.php');
-  const msg = el('div', { class: 'muted' });
+  const msg = el('div', { class: 'muted small', style: 'margin-top:10px' });
   const act = async (data) => { try { const r = await api('admin.php', data); if (r.join_path) msg.textContent = 'Send this link: ' + location.origin + location.pathname.replace(/\/[^/]*$/, '/') + r.join_path; else renderAdmin(); } catch (e) { msg.textContent = e.message; } };
-  const uName = el('input', { type: 'text', placeholder: 'username' }), fName = el('input', { type: 'text', placeholder: 'Full name' }), cap = el('input', { type: 'number', value: 25, min: 0, max: 200 });
+  const uName = el('input', { type: 'text', placeholder: 'username', style: 'max-width:160px' }), fName = el('input', { type: 'text', placeholder: 'Full name', style: 'max-width:200px' }), cap = el('input', { type: 'number', value: 25, min: 0, max: 200, style: 'max-width:90px', 'aria-label': 'Monthly cap in USD' });
   root.textContent = '';
-  root.append(el('div', { class: 'settings' },
-    el('div', { class: 'panel' }, el('h2', {}, 'People'),
-      el('table', {}, el('tr', {}, ['User', 'Status', 'Jobs', 'AI this month', 'Cap', ''].map((h) => el('th', {}, h))),
-        d.users.map((u) => el('tr', {},
-          el('td', {}, `${u.name || ''} (${u.username})` + (u.is_admin ? ' · admin' : '')), el('td', {}, u.status), el('td', {}, String(u.jobs)),
-          el('td', {}, '$' + u.month_cost.toFixed(2)), el('td', {}, u.cap_usd === null ? 'none' : '$' + u.cap_usd),
-          el('td', {}, u.is_admin ? null : [
-            el('button', { onclick: () => { const v = prompt('Monthly cap in USD', u.cap_usd ?? 25); if (v !== null) act({ action: 'cap', id: u.id, cap_usd: v }); } }, 'Cap'),
-            el('button', { onclick: () => act({ action: u.status === 'disabled' ? 'enable' : 'disable', id: u.id }) }, u.status === 'disabled' ? 'Enable' : 'Disable'),
-            el('button', { onclick: () => act({ action: 'reinvite', id: u.id }) }, 'New invite link')])))),
-      el('h2', {}, 'Invite someone'),
-      el('div', { class: 'actions' }, uName, fName, el('span', {}, 'Cap $'), cap, el('button', { class: 'primary', onclick: () => act({ action: 'invite', username: uName.value, name: fName.value, cap_usd: cap.value }) }, 'Create invite link')),
+  root.append(pageHead('People and usage', 'Invite people, set their monthly AI limit and see what the AI is costing.'),
+    el('div', { class: 'tablebox' }, el('table', {}, el('tr', {}, ['Person', 'Status', 'Jobs', 'AI this month', 'Monthly cap', ''].map((h) => el('th', {}, h))),
+      d.users.map((u) => el('tr', {},
+        el('td', { class: 'name' }, u.name || u.username, el('small', {}, u.username + (u.is_admin ? ' · admin' : ''))), el('td', {}, el('span', { class: 'pill ' + (u.status === 'active' ? 'yes' : u.status === 'disabled' ? 'no' : 'unclear') }, u.status)), el('td', {}, String(u.jobs)),
+        el('td', {}, '$' + u.month_cost.toFixed(2)), el('td', {}, u.cap_usd === null ? 'No cap' : '$' + u.cap_usd),
+        el('td', {}, u.is_admin ? null : [
+          el('button', { onclick: () => { const v = prompt('Monthly cap in USD', u.cap_usd ?? 25); if (v !== null) act({ action: 'cap', id: u.id, cap_usd: v }); } }, 'Change cap'),
+          el('button', { onclick: () => act({ action: u.status === 'disabled' ? 'enable' : 'disable', id: u.id }) }, u.status === 'disabled' ? 'Enable' : 'Disable'),
+          el('button', { onclick: () => act({ action: 'reinvite', id: u.id }) }, 'New invite link')]))))),
+    el('div', { class: 'panel', style: 'border-top:0' }, el('h2', {}, 'Invite someone'), el('p', {}, 'They choose their own password from the link, then add their resume.'),
+      el('div', { class: 'actions' }, uName, fName, el('span', { class: 'muted' }, 'Cap $'), cap, el('button', { class: 'dark', onclick: () => act({ action: 'invite', username: uName.value, name: fName.value, cap_usd: cap.value }) }, 'Create invite link')),
       msg),
-    el('div', { class: 'panel' }, el('h2', {}, 'AI usage this month'),
-      el('p', { class: 'muted' }, 'Model: ' + d.model),
-      el('table', {}, el('tr', {}, ['Kind', 'Calls', 'Cost'].map((h) => el('th', {}, h))), d.usage_by_kind.map((k) => el('tr', {}, el('td', {}, k.kind), el('td', {}, String(k.calls)), el('td', {}, '$' + k.cost.toFixed(2))))),
-      d.last_ai_error ? el('p', { class: 'err' }, 'Last AI error: ' + d.last_ai_error) : null)));
+    el('div', { class: 'panel' }, el('h2', {}, 'AI usage this month'), el('p', {}, 'Model: ' + d.model),
+      el('div', { class: 'tablebox' }, el('table', {}, el('tr', {}, ['Task', 'Calls', 'Cost'].map((h) => el('th', {}, h))), d.usage_by_kind.map((k) => el('tr', {}, el('td', {}, { score: 'Matching jobs', draft: 'Writing drafts', lookup: 'Company lookups', websearch: 'Web job search', watchlist: 'Company suggestions', tailor: 'Resume points', extract: 'Reading resumes', profile: 'Building profiles' }[k.kind] || k.kind), el('td', {}, String(k.calls)), el('td', {}, '$' + k.cost.toFixed(2)))))),
+      d.last_ai_error ? el('p', { class: 'err', style: 'margin-top:10px' }, 'Last AI error: ' + d.last_ai_error) : null));
 }
 
 // ---------- Routing ----------
 function route() {
-  const v = ['settings', 'admin'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'jobs';
-  for (const name of ['jobs', 'settings', 'admin']) $('v-' + name).hidden = name !== v;
+  const v = ['settings', 'admin', 'targets'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'jobs';
+  for (const name of ['jobs', 'targets', 'settings', 'admin']) $('v-' + name).hidden = name !== v;
   document.querySelectorAll('#views a').forEach((a) => a.classList.toggle('on', a.getAttribute('href') === '#' + v));
   if (v === 'settings') renderSettings().catch((e) => { $('v-settings').textContent = e.message; });
   else if (v === 'admin') renderAdmin().catch((e) => { $('v-admin').textContent = e.message; });
+  else if (v === 'targets') renderTargets().catch((e) => { $('v-targets').textContent = e.message; });
   else load().catch((e) => { $('msg').textContent = e.message; });
 }
 
 if ($('list')) {
   $('dlgRedo').addEventListener('click', writeDraft);
-  $('dlgCopy').addEventListener('click', async () => { try { await navigator.clipboard.writeText($('dlgBody').value); $('dlgMsg').textContent = 'Copied.'; } catch { $('dlgMsg').textContent = 'Could not copy.'; } });
+  $('dlgCopy').addEventListener('click', async () => { try { await navigator.clipboard.writeText($('dlgBody').value); toast('Copied'); } catch { $('dlgMsg').textContent = 'Could not copy.'; } });
   $('dlgClose').addEventListener('click', async () => { await saveDraft().catch(() => {}); $('dlg').close(); cur = null; render(); });
   $('dlgGo').addEventListener('click', () => go().catch((e) => { $('dlgMsg').textContent = e.message; }));
   $('btnFind').addEventListener('click', async () => {
     $('btnFind').disabled = true;
     $('msg').textContent = 'Searching the web for recent openings… this can take a minute or two.';
-    try { const r = await api('me.php', { action: 'find_jobs' }); $('msg').textContent = `Found ${r.web} new from web search and ${r.careers} from company pages.`; await load(); }
+    try { const r = await api('me.php', { action: 'find_jobs' }); $('msg').textContent = ''; toast(`Found ${r.web} new from web search and ${r.careers} from company pages`); await load(); }
     catch (e) { $('msg').textContent = e.message; }
     $('btnFind').disabled = false;
   });
@@ -431,5 +535,13 @@ if ($('list')) {
   if (!TABS.some(([id]) => id === tab)) tab = 'mail';
   window.addEventListener('hashchange', route);
   route();
-  setInterval(() => { if (!$('v-jobs').hidden && !scoring && !document.hidden && !$('dlg').open) load().catch(() => {}); }, 60000);
+  api('me.php').then((m) => {
+    $('usage').textContent = '$' + m.month_cost.toFixed(2) + (m.cap_usd === null ? ' spent' : ' of $' + m.cap_usd.toFixed(0));
+    $('navTargets').textContent = String(m.targets.total);
+  }).catch(() => {});
+  // Refresh quietly, but never while someone is typing or has a job open.
+  setInterval(() => {
+    const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes((document.activeElement || {}).tagName);
+    if (!$('v-jobs').hidden && !scoring && !document.hidden && !$('dlg').open && !openId && !typing) load().catch(() => {});
+  }, 60000);
 }
