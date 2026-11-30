@@ -65,7 +65,8 @@ function migrate(PDO $pdo): void
     $tail = $mysql ? ' DEFAULT CHARSET=utf8mb4' : '';
     $pdo->exec('CREATE TABLE IF NOT EXISTS meta (k VARCHAR(40) NOT NULL PRIMARY KEY, v TEXT)' . $tail);
     $ver = (int) $pdo->query("SELECT v FROM meta WHERE k = 'schema'")->fetchColumn();
-    if ($ver >= 3) return;
+    if ($ver >= 4) return;
+    if ($ver >= 3) { migrate_v4($pdo, $tail); return; }
     if ($ver >= 2) { migrate_v3($pdo, $tail); return; }
 
     $pdo->exec('CREATE TABLE IF NOT EXISTS users (
@@ -179,6 +180,19 @@ function migrate_v3(PDO $pdo, string $tail): void
     }
     $pdo->exec("DELETE FROM meta WHERE k = 'schema'");
     $pdo->exec("INSERT INTO meta (k, v) VALUES ('schema', '3')");
+    migrate_v4($pdo, $tail);
+}
+
+/** Target companies: a per-user list the daily search works through, a few companies at a time. */
+function migrate_v4(PDO $pdo, string $tail): void
+{
+    $pdo->exec('CREATE TABLE IF NOT EXISTS targets (
+        id VARCHAR(40) NOT NULL PRIMARY KEY, user_id VARCHAR(32) NOT NULL, name VARCHAR(190) NOT NULL, info VARCHAR(255),
+        priority INT NOT NULL DEFAULT 2, last_checked DATETIME, found INT NOT NULL DEFAULT 0
+    )' . $tail);
+    try { $pdo->exec('CREATE INDEX targets_user ON targets (user_id, last_checked)'); } catch (Throwable $e) { /* already there */ }
+    $pdo->exec("DELETE FROM meta WHERE k = 'schema'");
+    $pdo->exec("INSERT INTO meta (k, v) VALUES ('schema', '4')");
 }
 
 // ---------- HTTP helpers ----------

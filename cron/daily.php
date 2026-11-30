@@ -11,7 +11,10 @@ foreach (db()->query("SELECT id FROM users WHERE status = 'active'")->fetchAll()
     try {
         $web = !empty($u['prefs']['web_search']) ? websearch_jobs($u) : 0;
         $careers = watchlist_jobs($u);
-        echo "{$u['username']}: $web from web search, $careers from watchlist\n";
+        // Target companies: two batches of eight a day, so a 250-company list is covered about every two weeks.
+        $targets = 0;
+        for ($i = 0; $i < 2 && !over_cap($u); $i++) $targets += targets_jobs($u, 8)['added'];
+        echo "{$u['username']}: $web from web search, $careers from watchlist, $targets from target companies\n";
     } catch (Throwable $e) {
         echo "{$u['username']}: " . $e->getMessage() . "\n";
     }

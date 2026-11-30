@@ -19,7 +19,7 @@ function me_out(array $u): void
         'prefs' => array_merge($u['prefs'], ['watchlist' => array_values($watch)]),
         'risk_accepted' => $accepted, 'api_token' => $accepted ? $u['api_token'] : null,
         'month_cost' => round(month_cost($u['id']), 2), 'cap_usd' => $u['cap_usd'] === null ? null : (float) $u['cap_usd'],
-        'ai_ready' => ai_ready(), 'resume_changed' => !empty($u['_resume_changed']),
+        'ai_ready' => ai_ready(), 'resume_changed' => !empty($u['_resume_changed']), 'targets' => targets_summary($u),
     ]);
 }
 
@@ -32,12 +32,18 @@ if ($action === 'accept_risk') {
 } elseif ($action === 'password') {
     if (strlen((string) ($b['password'] ?? '')) < 8) json_out(['error' => 'Use at least 8 characters.'], 400);
     $pdo->prepare('UPDATE users SET password_hash = ? WHERE id = ?')->execute([password_hash((string) $b['password'], PASSWORD_DEFAULT), $user['id']]);
-} elseif (in_array($action, ['build_profile', 'find_jobs', 'extract_resume', 'retarget', 'suggest_watchlist'], true)) {
+} elseif ($action === 'save_targets') {
+    save_targets($user, $b['targets'] ?? '');
+} elseif (in_array($action, ['build_profile', 'find_jobs', 'extract_resume', 'retarget', 'suggest_watchlist', 'check_targets'], true)) {
     if (!ai_ready()) json_out(['error' => 'The AI key is not set on the server yet.'], 400);
     if ($action !== 'extract_resume' && trim((string) $user['resume_text']) === '') json_out(['error' => 'Add your resume and save it first.'], 400);
     @set_time_limit(240);
     session_write_close();
     try {
+        if ($action === 'check_targets') {
+            $r = targets_jobs($user, 8);
+            json_out(['ok' => true] + $r + ['targets' => targets_summary($user)]);
+        }
         if ($action === 'extract_resume') {
             $bytes = base64_decode((string) ($b['data'] ?? ''), true);
             if ($bytes === false || $bytes === '' || strlen($bytes) > 6000000) json_out(['error' => 'The file is empty or larger than 6 MB.'], 400);

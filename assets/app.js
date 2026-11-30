@@ -3,7 +3,7 @@ const TABS = [['mail', 'Mail apply'], ['dm', 'LinkedIn DM'], ['link', 'Apply lin
 const TAGS = { best_fit: 'Best fit', close_fit: 'Close fit', maybe_fit: 'Maybe fit', not_fit: 'Not a fit' };
 const TAG_ORDER = { best_fit: 0, close_fit: 1, maybe_fit: 2, not_fit: 3 };
 const STATUSES = { new: 'New', to_apply: 'To apply', applied: 'Applied', followed_up: 'Followed up', interview: 'Interview', offer: 'Offer', rejected: 'Rejected', skipped: 'Skipped' };
-const SOURCES = { feed: 'LinkedIn feed', search: 'LinkedIn search', web: 'Web search', careers: 'Company page' };
+const SOURCES = { feed: 'LinkedIn feed', search: 'LinkedIn search', web: 'Web search', careers: 'Company page', target: 'Target company' };
 const OPEN = ['new', 'to_apply'];
 let jobs = [], counts = {}, pending = 0, loadedAll = false, me = null, scoring = false;
 let tab = localStorage.getItem('tab') || 'mail';
@@ -119,7 +119,7 @@ function card(j) {
   if (scored && tab === 'dm') a.append(el('button', { class: 'primary', onclick: () => openDraft(j, 'dm') }, j.has_dm ? 'Open DM draft' : 'Draft DM'));
   if (scored && tab === 'link') a.append(link(j.apply_link, 'Open apply link', 'btn primary'));
   if (scored) a.append(el('button', { onclick: () => showPoints(j, points, false) }, 'Resume points'));
-  a.append(link(j.url, j.source === 'web' || j.source === 'careers' ? 'Open job page' : 'Open post'));
+  a.append(link(j.url, ['web', 'careers', 'target'].includes(j.source) ? 'Open job page' : 'Open post'));
   if (!j.url) a.append(link(j.author_url, 'Poster profile'));
   a.append(el('select', { onchange: (e) => setStatus(j, e.target.value) },
     Object.entries(STATUSES).map(([v, t]) => el('option', { value: v, selected: v === j.status }, t))));
@@ -318,6 +318,17 @@ async function renderSettings() {
     } catch (e) { msg.textContent = e.message; }
   };
 
+  const tg = me.targets || { total: 0, checked: 0, with_jobs: 0, lines: [] };
+  const fTargets = el('textarea', { rows: 10, placeholder: 'One company per line: Company | note | High, Medium or Low' }, tg.lines.join('\n'));
+  const tMsg = el('span', { class: 'muted' }, `${tg.total} companies · ${tg.checked} checked so far · openings found at ${tg.with_jobs}`);
+  const targetsPanel = el('div', { class: 'panel' }, el('h2', {}, 'Target companies'),
+    el('p', { class: 'muted' }, 'Every day the web search checks the next 16 companies on this list for openings that fit your resume and locations, highest priority first, then starts over. Results appear under the "Target company" source.'),
+    field('Companies', fTargets, 'One per line: Company | note | High, Medium or Low'),
+    el('div', { class: 'actions' },
+      el('button', { class: 'primary', onclick: async () => { tMsg.textContent = 'Saving…'; try { me = await api('me.php', { action: 'save_targets', targets: fTargets.value }); tMsg.textContent = `Saved. ${me.targets.total} companies on your list.`; } catch (e) { tMsg.textContent = e.message; } } }, 'Save list'),
+      el('button', { onclick: async () => { tMsg.textContent = 'Checking the next 8 companies… about a minute.'; try { const r = await api('me.php', { action: 'check_targets' }); tMsg.textContent = `Checked ${r.checked.join(', ')}. ${r.added} new openings added.`; } catch (e) { tMsg.textContent = e.message; } } }, 'Check the next 8 now'),
+      tMsg));
+
   const ext = el('div', { class: 'panel' }, el('h2', {}, 'LinkedIn extension'));
   if (me.risk_accepted) {
     ext.append(el('p', {}, 'Dashboard URL: ', el('code', {}, location.origin + location.pathname.replace(/\/[^/]*$/, ''))),
@@ -358,6 +369,7 @@ async function renderSettings() {
       field('Company watchlist', f.watch, 'Checked daily for new roles in your locations. One per line: greenhouse:slug Name, lever:slug Name or ashby:slug Name.'),
       el('div', { class: 'actions' }, el('button', { onclick: suggest }, 'Suggest companies for my profile'))),
     el('div', { class: 'actions sticky' }, el('button', { class: 'primary', onclick: () => save(false) }, 'Save'), el('button', { onclick: () => save(true) }, 'Save and re-read open jobs'), msg),
+    targetsPanel,
     ext,
     el('div', { class: 'panel' }, el('h2', {}, 'Account'),
       el('p', { class: 'muted' }, `AI usage this month: $${me.month_cost.toFixed(2)}` + (me.cap_usd === null ? '' : ` of $${me.cap_usd.toFixed(0)}`)),

@@ -70,9 +70,16 @@ function websearch_jobs(array $user): int
         . "Return up to 10 openings, each in this exact form, and nothing else:\n<job>\ntitle: \ncompany: \nlocation: \nposted: (a date or \"3 days ago\" if the page shows it, otherwise the single word unknown)\nurl: \nabout: (2-4 sentences on responsibilities and requirements, from the page)\n</job>";
     $tools = [['type' => 'web_search_20250305', 'name' => 'web_search', 'max_uses' => 6, 'blocked_domains' => ['linkedin.com', 'naukri.com', 'jooble.org', 'jobsfrontrunner.com', 'talent.com', 'jobrapido.com', 'simplyhired.co.in', 'glassdoor.co.in', 'indeed.com']]];
     $raw = claude($user, 'websearch', $system, $ask, 10000, $tools);
+    return store_found_jobs($user, $raw, 'web', 10);
+}
+
+/** Saves the <job> blocks from a search reply. Returns [number added, company names seen]. */
+function store_found(array $user, string $raw, string $source, int $max): array
+{
     preg_match_all('~<job>(.*?)</job>~s', $raw, $m);
     $added = 0;
-    foreach (array_slice($m[1], 0, 10) as $block) {
+    $companies = [];
+    foreach (array_slice($m[1], 0, $max) as $block) {
         $f = [];
         foreach (['title', 'company', 'location', 'posted', 'url', 'about'] as $k) {
             $f[$k] = preg_match('~^\s*' . $k . ':\s*(.+?)\s*(?=^\s*(?:title|company|location|posted|url|about):|\z)~ims', $block, $mm) ? trim($mm[1]) : '';
@@ -83,9 +90,98 @@ function websearch_jobs(array $user): int
         $page = html_to_text(safe_fetch($f['url']));
         $bodyText = mb_strlen($page) > 800 ? cut($page, 9000) : $f['about'];
         $text = "{$f['title']}\nCompany: {$f['company']}\nLocation: {$f['location']}\nPosted: {$f['posted']}\n\n$bodyText";
-        if (add_job($user, 'web:' . sha1($f['url']), 'web', ['url' => $f['url'], 'company' => $f['company'], 'posted' => $f['posted'], 'text' => $text])) $added++;
+        if (add_job($user, 'web:' . sha1($f['url']), $source, ['url' => $f['url'], 'company' => $f['company'], 'posted' => $f['posted'], 'text' => $text])) $added++;
+        $companies[] = mb_strtolower($f['company']);
     }
-    return $added;
+    return [$added, $companies];
+}
+
+function store_found_jobs(array $user, string $raw, string $source, int $max): int
+{
+    return store_found($user, $raw, $source, $max)[0];
+}
+
+/**
+ * Checks the next few companies on the user's target list for openings that fit.
+ * Highest priority and longest-unchecked first. Returns ['checked' => [names], 'added' => n].
+ */
+function targets_jobs(array $user, int $n = 8): array
+{
+    $pdo = db();
+    $st = $pdo->prepare('SELECT * FROM targets WHERE user_id = ? ORDER BY CASE WHEN last_checked IS NULL THEN 0 ELSE 1 END, last_checked ASC, priority DESC, name ASC LIMIT ' . max(1, min(12, $n)));
+    $st->execute([$user['id']]);
+    $batch = $st->fetchAll();
+    if (!$batch) return ['checked' => [], 'added' => 0];
+    $p = $user['prefs'];
+    $where = implode(', ', array_merge($p['locations_preferred'], $p['locations_ok'])) ?: $p['country'];
+    if (!empty($p['remote_ok'])) $where .= ', or fully remote for people in ' . $p['country'];
+    $list = '';
+    foreach ($batch as $t) $list .= '- ' . $t['name'] . ($t['info'] ? ' (' . $t['info'] . ')' : '') . "\n";
+    $system = "You check specific companies' careers pages for one job seeker using web search. Only report openings you saw in search results, with their real URLs. Never invent a job or a link.";
+    $ask = candidate_block($user) . "\n\nLocations: $where\nExperience range the candidate applies to: {$p['exp_min']} to {$p['exp_max']} years\nToday: " . gmdate('Y-m-d') . "\n\n"
+        . "COMPANIES TO CHECK:\n$list\n"
+        . "For each company, search for its current openings in these locations that this person could do well, judged by the work described "
+        . "(for example \"<company> careers <city> product manager\"; vary the role words to what the resume supports). One or two searches per company. "
+        . "Report an opening ONLY if the result is that company's own careers site or its applicant-tracking page for one specific job, in a matching location. "
+        . "No job boards or aggregators. At most 2 openings per company; skip a company where you find nothing suitable.\n\n"
+        . "Return each opening in this exact form, and nothing else:\n<job>\ntitle: \ncompany: (the name exactly as in the list above)\nlocation: \nposted: (a date or \"3 days ago\" if the page shows it, otherwise the single word unknown)\nurl: \nabout: (2-4 sentences on responsibilities and requirements, from the page)\n</job>";
+    $tools = [['type' => 'web_search_20250305', 'name' => 'web_search', 'max_uses' => count($batch) + 3,
+        'blocked_domains' => ['linkedin.com', 'naukri.com', 'jooble.org', 'talent.com', 'jobrapido.com', 'glassdoor.co.in', 'indeed.com']]];
+    $raw = claude($user, 'websearch', $system, $ask, 10000, $tools);
+    [$added, $companies] = store_found($user, $raw, 'target', 2 * count($batch));
+    $pdo = db();
+    $upd = $pdo->prepare('UPDATE targets SET last_checked = ?, found = found + ? WHERE id = ?');
+    $names = [];
+    foreach ($batch as $t) {
+        $hits = count(array_filter($companies, fn($c) => $c !== '' && (stripos($t['name'], $c) !== false || stripos($c, mb_strtolower(preg_replace('/\s*\(.*$/', '', $t['name']))) !== false)));
+        $upd->execute([now(), $hits, $t['id']]);
+        $names[] = $t['name'];
+    }
+    return ['checked' => $names, 'added' => $added];
+}
+
+/** Replaces the user's target list. Lines: "Company | note | High", or arrays with name, info, priority. Keeps check history for names that stay. */
+function save_targets(array $user, $input): int
+{
+    $rows = [];
+    $prio = ['high' => 3, 'medium' => 2, 'low' => 1];
+    foreach (is_array($input) ? $input : preg_split('/\R/', (string) $input) as $item) {
+        if (is_string($item)) {
+            $parts = array_map('trim', explode('|', $item));
+            $item = ['name' => $parts[0] ?? '', 'info' => $parts[1] ?? '', 'priority' => $parts[2] ?? ''];
+        }
+        $name = cut(trim((string) ($item['name'] ?? '')), 190);
+        if ($name === '' || isset($rows[mb_strtolower($name)])) continue;
+        $pr = $item['priority'] ?? 2;
+        $rows[mb_strtolower($name)] = [$name, cut(trim((string) ($item['info'] ?? '')), 250), is_numeric($pr) ? max(1, min(3, (int) $pr)) : ($prio[strtolower((string) $pr)] ?? 2)];
+        if (count($rows) >= 400) break;
+    }
+    $pdo = db();
+    $have = [];
+    $st = $pdo->prepare('SELECT id, name FROM targets WHERE user_id = ?');
+    $st->execute([$user['id']]);
+    foreach ($st->fetchAll() as $t) $have[mb_strtolower($t['name'])] = $t['id'];
+    foreach ($rows as $key => [$name, $info, $pr]) {
+        if (isset($have[$key])) {
+            $pdo->prepare('UPDATE targets SET name = ?, info = ?, priority = ? WHERE id = ?')->execute([$name, $info, $pr, $have[$key]]);
+            unset($have[$key]);
+        } else {
+            $pdo->prepare('INSERT INTO targets (id, user_id, name, info, priority) VALUES (?,?,?,?,?)')->execute([sha1($user['id'] . '|t|' . $key), $user['id'], $name, $info, $pr]);
+        }
+    }
+    foreach ($have as $id) $pdo->prepare('DELETE FROM targets WHERE id = ?')->execute([$id]);
+    return count($rows);
+}
+
+function targets_summary(array $user): array
+{
+    $st = db()->prepare('SELECT name, info, priority, last_checked, found FROM targets WHERE user_id = ? ORDER BY priority DESC, name ASC');
+    $st->execute([$user['id']]);
+    $rows = $st->fetchAll();
+    $label = [3 => 'High', 2 => 'Medium', 1 => 'Low'];
+    return ['total' => count($rows), 'checked' => count(array_filter($rows, fn($r) => $r['last_checked'] !== null)),
+        'with_jobs' => count(array_filter($rows, fn($r) => (int) $r['found'] > 0)),
+        'lines' => array_map(fn($r) => $r['name'] . ' | ' . $r['info'] . ' | ' . ($label[(int) $r['priority']] ?? 'Medium'), $rows)];
 }
 
 /**

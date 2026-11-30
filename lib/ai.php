@@ -196,13 +196,13 @@ function save_score(array $row, array $o, array $prefs): void
 {
     $emails = arr($row['emails']);
     $links = array_merge(arr($row['job_links']), arr($row['links']));
-    if (in_array($row['source'], ['web', 'careers'], true) && $row['url']) array_unshift($links, (string) $row['url']);
+    if (in_array($row['source'], ['web', 'careers', 'target'], true) && $row['url']) array_unshift($links, (string) $row['url']);
     $methods = array_values(array_intersect(['email', 'dm', 'link'], is_array($o['apply_methods'] ?? null) ? $o['apply_methods'] : []));
     $applyEmail = is_string($o['apply_email'] ?? null) && filter_var($o['apply_email'], FILTER_VALIDATE_EMAIL) ? $o['apply_email'] : ($emails[0] ?? null);
     $applyLink = is_string($o['apply_link'] ?? null) && preg_match('~^https?://~i', $o['apply_link']) ? $o['apply_link'] : ($links[0] ?? null);
     if ($applyEmail && !in_array('email', $methods, true)) $methods[] = 'email';
     if (in_array('email', $methods, true) && !$applyEmail) $methods = array_values(array_diff($methods, ['email']));
-    if (in_array($row['source'], ['web', 'careers'], true) && $applyLink && !in_array('link', $methods, true)) $methods[] = 'link';
+    if (in_array($row['source'], ['web', 'careers', 'target'], true) && $applyLink && !in_array('link', $methods, true)) $methods[] = 'link';
     if (in_array('link', $methods, true) && !$applyLink) $methods = array_values(array_diff($methods, ['link']));
     // A reply that leaves is_job out still describes a job unless it says otherwise.
     if (!array_key_exists('is_job', $o)) $o['is_job'] = trim((string) ($o['role'] ?? '')) !== '' && stripos((string) $o['role'], 'not a job') === false;

@@ -77,6 +77,7 @@ if ($me && $me['status'] !== 'active') $me = null;
       <option value="search">LinkedIn search</option>
       <option value="web">Web search</option>
       <option value="careers">Company pages</option>
+      <option value="target">Target companies</option>
     </select>
     <button id="btnFind">Find jobs on the web</button>
     <span id="msg" class="muted"></span>
@@ -101,7 +102,7 @@ if ($me && $me['status'] !== 'active') $me = null;
     <button id="dlgGo" class="primary"></button>
   </div>
 </dialog>
-<script src="assets/app.js?v=4"></script>
+<script src="assets/app.js?v=5"></script>
 <?php endif; ?>
 </body>
 </html>
