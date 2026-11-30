@@ -13,6 +13,12 @@ function ai_model(): string
     return (string) (cfg()['model'] ?? 'claude-sonnet-5-5');
 }
 
+/** Search-heavy and copy-out tasks run on the light model; judgement and writing stay on the main model. */
+function model_for(string $kind): string
+{
+    return in_array($kind, ['websearch', 'lookup', 'extract', 'watchlist'], true) ? (string) (cfg()['model_light'] ?? 'claude-haiku-5-5') : ai_model();
+}
+
 function ai_ready(): bool
 {
     return !empty(cfg()['anthropic_key']);
@@ -58,9 +64,9 @@ function ai_handle(array $payload)
     return $ch;
 }
 
-function ai_payload(string $system, $messages, int $maxTokens, ?array $tools = null): array
+function ai_payload(string $system, $messages, int $maxTokens, ?array $tools = null, ?string $model = null): array
 {
-    $p = ['model' => ai_model(), 'max_tokens' => $maxTokens, 'system' => $system,
+    $p = ['model' => $model ?: ai_model(), 'max_tokens' => $maxTokens, 'system' => $system,
         'messages' => is_string($messages) ? [['role' => 'user', 'content' => $messages]] : $messages];
     if ($tools) $p['tools'] = $tools;
     return $p;
@@ -83,13 +89,13 @@ function ai_text(array $data): string
 }
 
 /** One AI call for one user. Checks the monthly cap first and records the cost. */
-function claude(array $user, string $kind, string $system, string $userMsg, int $maxTokens = 2000, ?array $tools = null): string
+function claude(array $user, string $kind, string $system, $userMsg, int $maxTokens = 2000, ?array $tools = null): string
 {
     if (over_cap($user)) throw new CapReached('Your monthly AI limit is used up. It resets on the 1st.');
     $messages = [['role' => 'user', 'content' => $userMsg]];
     $text = '';
     for ($i = 0; $i < 4; $i++) {
-        $ch = ai_handle(ai_payload($system, $messages, $maxTokens, $tools));
+        $ch = ai_handle(ai_payload($system, $messages, $maxTokens, $tools, model_for($kind)));
         $raw = curl_exec($ch);
         [$data, $err] = ai_decode($raw, (int) curl_getinfo($ch, CURLINFO_HTTP_CODE), curl_error($ch));
         curl_close($ch);
@@ -213,6 +219,16 @@ function save_score(array $row, array $o, array $prefs): void
         $list($o['strengths'] ?? []), $list($o['gaps'] ?? []), ($o['jd_detail'] ?? 'full') === 'thin' ? 'thin' : 'full',
         cut((string) ($o['summary'] ?? ''), 500), $tag, json_encode($reasons, JSON_UNESCAPED_UNICODE), now(), $row['id'],
     ]);
+    // The same opening posted by someone else (or found on another source): keep one, hide this copy.
+    $company = mb_strtolower(trim((string) ($o['company'] ?? '')));
+    $role = mb_strtolower(trim((string) ($o['role'] ?? '')));
+    if (!empty($o['is_job']) && $company !== '' && $role !== '' && ($row['status'] ?? 'new') === 'new') {
+        $st = db()->prepare('SELECT id FROM jobs2 WHERE user_id = ? AND id <> ? AND ai_done = 1 AND is_job = 1 AND dup_of IS NULL AND LOWER(company) = ? AND LOWER(role) = ? LIMIT 1');
+        $st->execute([$row['user_id'], $row['id'], cut($company, 250), cut($role, 250)]);
+        if ($twin = $st->fetchColumn()) db()->prepare('UPDATE jobs2 SET dup_of = ? WHERE id = ?')->execute([$twin, $row['id']]);
+    } else {
+        db()->prepare('UPDATE jobs2 SET dup_of = NULL WHERE id = ? AND dup_of IS NOT NULL AND fp IS NULL')->execute([$row['id']]);
+    }
 }
 
 /**
@@ -260,6 +276,7 @@ function score_pending(?string $userId = null, int $max = 15): array
         if ($running) curl_multi_select($mh, 1.0);
     } while ($running && $status === CURLM_OK);
 
+    $pdo = db(); // the wait above can outlive the connection
     $release = $pdo->prepare('UPDATE jobs2 SET ai_done = 0 WHERE id = ?');
     $miss = $pdo->prepare('UPDATE jobs2 SET ai_tries = ai_tries + 1, ai_done = CASE WHEN ai_tries >= 2 THEN -1 ELSE 0 END WHERE id = ?');
     $scored = 0;
@@ -314,44 +331,96 @@ function no_dashes(string $t): string
     return preg_replace('/\s*[—–]\s*/u', ', ', $t) ?? $t;
 }
 
+/** Short facts about a company from a web lookup, cached for three weeks and shared by all drafts. */
+function company_facts(array $user, string $company, string $role): string
+{
+    $key = cut(mb_strtolower(trim($company)), 190);
+    if ($key === '') return '';
+    $pdo = db();
+    $st = $pdo->prepare('SELECT note, at FROM company_notes WHERE ckey = ?');
+    $st->execute([$key]);
+    $hit = $st->fetch();
+    if ($hit && strtotime((string) $hit['at'] . ' UTC') > time() - 21 * 86400) return (string) $hit['note'];
+    $raw = claude($user, 'lookup', 'You look up companies on the web for a job applicant. Report only what the search results say. Never guess.',
+        "Company: $company\nIt is hiring for: $role\n\nSearch the web, then return exactly:\n<note>What the company does, in one sentence. Then up to two things from the last 12 months "
+        . "that someone applying could mention (a launch, product, funding, expansion, acquisition), each with its date and the source site in brackets. "
+        . "If you cannot confirm you found the right company, write only: none</note>", 3000,
+        [['type' => 'web_search_20250305', 'name' => 'web_search', 'max_uses' => 2]]);
+    $note = cut(tag_of($raw, 'note'), 900) ?: 'none';
+    $pdo = db();
+    $pdo->prepare('DELETE FROM company_notes WHERE ckey = ?')->execute([$key]);
+    $pdo->prepare('INSERT INTO company_notes (ckey, note, at) VALUES (?,?,?)')->execute([$key, $note, now()]);
+    return $note;
+}
+
 function draft_message(array $user, array $job, string $type): array
 {
     $p = $user['profile'];
     $name = $user['name'] ?: $user['username'];
     $company = trim((string) $job['company']);
-    $lookup = $company !== '';
+    $facts = '';
+    try { $facts = $company !== '' ? company_facts($user, $company, (string) $job['role']) : ''; } catch (CapReached $e) { throw $e; } catch (Throwable $e) { $facts = ''; }
+    $known = $facts !== '' && stripos($facts, 'none') !== 0;
     $system = "You write short job-application messages sent by $name, in first person.\n\n" . HUMAN_RULES . "\n\n"
         . "Content rules:\n"
         . "- Use only facts from the resume below. Never invent experience, numbers or titles.\n"
         . "- Pick the ONE achievement or skill from the resume that matters most for this specific job. Leave out everything unrelated, however impressive.\n"
-        . ($lookup
-            ? "- First search the web for the company ($company): what it does and anything recent that bears on this role (a launch, product, funding, expansion). "
-                . "Use one specific fact as a short reason for writing to them, tied to the candidate's experience. If you find nothing reliable about the right company, leave the company point out. Never guess.\n"
-            : "- The company is not named, so do not make any claim about it.\n")
+        . ($known
+            ? "- COMPANY FACTS (from a web lookup): $facts\n  Use at most one of these as a short reason for writing to them, and only if it connects to the candidate's experience. Add nothing about the company beyond these facts.\n"
+            : "- Nothing reliable is known about the company, so make no claim about it.\n")
         . "\n" . candidate_block($user)
         . "\nContact: " . implode(' · ', array_filter([$p['phone'] ?? '', $p['email'] ?? '', $p['linkedin'] ?? '']));
     $post = "JOB POST" . ($job['author'] ? " (posted by {$job['author']})" : '') . ":\n" . cut($job['post_text'], 6000)
         . "\n\nRole: {$job['role']}\nCompany: " . ($company ?: 'not named');
     if ($type === 'dm') {
         $ask = "Write a LinkedIn message to the person who posted this: about 40 words, 55 at most. Greet them by first name, name the role, "
-            . "give the one relevant fact about the candidate" . ($lookup ? ' and the company point if you have one' : '') . ", and offer to send the resume. No sign-off block.";
+            . "give the one relevant fact about the candidate" . ($known ? ' and the company point if it fits' : '') . ", and offer to send the resume. No sign-off block.";
     } else {
         $ask = "Write an application email: 60 to 80 words in the body, never more than 90. Greet the poster by first name if known (otherwise \"Hi,\"). "
-            . "Say which role, give the one relevant achievement" . ($lookup ? ', add the company point if you have one' : '') . ", say the resume is attached. "
+            . "Say which role, give the one relevant achievement" . ($known ? ', add the company point if it fits' : '') . ", say the resume is attached. "
             . "Sign off with the name, phone and LinkedIn on separate lines (the sign-off does not count toward the word limit). "
             . "Subject: \"Application: <role> - $name\", unless the post asks for a specific subject format.";
     }
     $ask .= "\n\nReturn exactly this and nothing else:\n" . ($type === 'dm' ? '' : "<subject>the subject line</subject>\n")
-        . "<draft>the message</draft>\n<company_note>" . ($lookup ? 'the company fact you used and where it came from, or \"none found\"' : 'none') . "</company_note>";
-    $tools = $lookup ? [['type' => 'web_search_20250305', 'name' => 'web_search', 'max_uses' => 2]] : null;
-    $raw = claude($user, 'draft', $system, $post . "\n\n" . $ask, 6000, $tools);
+        . "<draft>the message</draft>\n<company_note>" . ($known ? 'the company fact you used with its source, or \"not used\"' : 'none') . "</company_note>";
+    $raw = claude($user, 'draft', $system, $post . "\n\n" . $ask, 6000);
     $body = tag_of($raw, 'draft');
     if ($body === '') {
         @file_put_contents(cfg()['_dir'] . '/last-ai-error.txt', now() . ' [draft] no draft tag; reply: ' . cut($raw, 400) . "\n");
         throw new RuntimeException('The AI returned an empty draft. Try again.');
     }
-    $body = no_dashes($body);
-    return ['subject' => tag_of($raw, 'subject'), 'body' => $body, 'company_note' => cut(tag_of($raw, 'company_note'), 600)];
+    return ['subject' => tag_of($raw, 'subject'), 'body' => no_dashes($body), 'company_note' => cut(tag_of($raw, 'company_note'), 600)];
+}
+
+/** Reads the text out of an uploaded resume: PDF (read by the AI), Word .docx, or plain text. */
+function extract_resume(array $user, string $filename, string $bytes): string
+{
+    $ext = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
+    if (strncmp($bytes, '%PDF', 4) === 0) $ext = 'pdf';
+    if ($ext === 'txt' || $ext === 'md') return trim(mb_convert_encoding($bytes, 'UTF-8', 'UTF-8, ISO-8859-1'));
+    if ($ext === 'docx') {
+        if (!class_exists('ZipArchive')) throw new RuntimeException('Word files cannot be read on this server. Upload a PDF or paste the text.');
+        $tmp = tempnam(sys_get_temp_dir(), 'cv');
+        file_put_contents($tmp, $bytes);
+        $zip = new ZipArchive();
+        $xml = $zip->open($tmp) === true ? (string) $zip->getFromName('word/document.xml') : '';
+        @unlink($tmp);
+        if ($xml === '') throw new RuntimeException('Could not read that Word file. Upload a PDF or paste the text.');
+        $xml = preg_replace('~</w:p>|<w:br[^>]*/>~', "\n", $xml) ?? $xml;
+        $xml = preg_replace('~<w:tab[^>]*/>~', "\t", $xml) ?? $xml;
+        return trim(preg_replace("/\n{3,}/", "\n\n", html_entity_decode(strip_tags($xml), ENT_QUOTES | ENT_XML1, 'UTF-8')) ?? '');
+    }
+    if ($ext === 'pdf') {
+        $raw = claude($user, 'extract', 'You copy text out of documents exactly. You add nothing and leave nothing out.', [
+            ['type' => 'document', 'source' => ['type' => 'base64', 'media_type' => 'application/pdf', 'data' => base64_encode($bytes)]],
+            ['type' => 'text', 'text' => 'Copy out the full text of this resume as plain text, in reading order. Keep every line, number, date and link exactly as written. '
+                . 'No commentary, no markdown. Wrap the text in <resume></resume>.'],
+        ], 8000);
+        $text = tag_of($raw, 'resume');
+        if (mb_strlen($text) < 200) throw new RuntimeException('Could not read text from that PDF. Paste the resume text instead.');
+        return $text;
+    }
+    throw new RuntimeException('Upload a PDF, a Word .docx or a .txt file.');
 }
 
 function tailor_points(array $user, array $job): string

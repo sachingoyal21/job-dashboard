@@ -19,7 +19,7 @@ function me_out(array $u): void
         'prefs' => array_merge($u['prefs'], ['watchlist' => array_values($watch)]),
         'risk_accepted' => $accepted, 'api_token' => $accepted ? $u['api_token'] : null,
         'month_cost' => round(month_cost($u['id']), 2), 'cap_usd' => $u['cap_usd'] === null ? null : (float) $u['cap_usd'],
-        'ai_ready' => ai_ready(),
+        'ai_ready' => ai_ready(), 'resume_changed' => !empty($u['_resume_changed']),
     ]);
 }
 
@@ -32,12 +32,37 @@ if ($action === 'accept_risk') {
 } elseif ($action === 'password') {
     if (strlen((string) ($b['password'] ?? '')) < 8) json_out(['error' => 'Use at least 8 characters.'], 400);
     $pdo->prepare('UPDATE users SET password_hash = ? WHERE id = ?')->execute([password_hash((string) $b['password'], PASSWORD_DEFAULT), $user['id']]);
-} elseif ($action === 'build_profile' || $action === 'find_jobs') {
+} elseif (in_array($action, ['build_profile', 'find_jobs', 'extract_resume', 'retarget', 'suggest_watchlist'], true)) {
     if (!ai_ready()) json_out(['error' => 'The AI key is not set on the server yet.'], 400);
-    if (trim((string) $user['resume_text']) === '') json_out(['error' => 'Paste your resume and save it first.'], 400);
+    if ($action !== 'extract_resume' && trim((string) $user['resume_text']) === '') json_out(['error' => 'Add your resume and save it first.'], 400);
     @set_time_limit(240);
     session_write_close();
     try {
+        if ($action === 'extract_resume') {
+            $bytes = base64_decode((string) ($b['data'] ?? ''), true);
+            if ($bytes === false || $bytes === '' || strlen($bytes) > 6000000) json_out(['error' => 'The file is empty or larger than 6 MB.'], 400);
+            json_out(['ok' => true, 'text' => cut(extract_resume($user, (string) ($b['filename'] ?? ''), $bytes), 20000)]);
+        }
+        if ($action === 'suggest_watchlist' || $action === 'retarget') {
+            $prefs = $user['prefs'];
+            $profile = $user['profile'];
+            $out = ['ok' => true];
+            if ($action === 'retarget') {
+                // New resume: rebuild the summary and the LinkedIn searches from it.
+                $built = build_profile($user);
+                $profile['summary'] = $built['summary'];
+                if ($built['searches']) $prefs['searches'] = $built['searches'];
+                $out += ['summary' => $built['summary'], 'searches' => $prefs['searches']];
+            }
+            $found = suggest_watchlist($user);
+            if ($found) $prefs['watchlist'] = array_map(fn($w) => ['type' => $w['type'], 'slug' => $w['slug'], 'name' => $w['name']], $action === 'retarget' ? $found
+                : array_slice(array_values(array_column(array_merge($found, array_filter((array) $prefs['watchlist'], 'is_array')), null, 'slug')), 0, 25));
+            db()->prepare('UPDATE users SET profile = ?, prefs = ? WHERE id = ?')
+                ->execute([json_encode($profile, JSON_UNESCAPED_UNICODE), json_encode($prefs, JSON_UNESCAPED_UNICODE), $user['id']]);
+            $out['companies'] = array_map(fn($w) => "{$w['name']} ({$w['open']} open in your locations)", $found);
+            $out['watchlist'] = array_map(fn($w) => "{$w['type']}:{$w['slug']} {$w['name']}", $prefs['watchlist']);
+            json_out($out);
+        }
         if ($action === 'find_jobs') {
             $web = !empty($user['prefs']['web_search']) ? websearch_jobs($user) : 0;
             json_out(['ok' => true, 'web' => $web, 'careers' => watchlist_jobs($user)]);
@@ -46,7 +71,7 @@ if ($action === 'accept_risk') {
         $profile = array_merge($user['profile'], ['summary' => $built['summary']]);
         $prefs = $user['prefs'];
         if (!$prefs['searches']) $prefs['searches'] = $built['searches'];
-        $pdo->prepare('UPDATE users SET profile = ?, prefs = ? WHERE id = ?')
+        db()->prepare('UPDATE users SET profile = ?, prefs = ? WHERE id = ?')
             ->execute([json_encode($profile, JSON_UNESCAPED_UNICODE), json_encode($prefs, JSON_UNESCAPED_UNICODE), $user['id']]);
         json_out(['ok' => true, 'summary' => $built['summary'], 'suggested_searches' => $built['searches'], 'years' => $built['years']]);
     } catch (CapReached $e) {
@@ -72,10 +97,21 @@ if ($action === 'accept_risk') {
     }
     $resume = isset($b['resume_text']) && is_string($b['resume_text']) ? cut($b['resume_text'], 20000) : (string) $user['resume_text'];
     $name = isset($b['name']) && is_string($b['name']) && trim($b['name']) !== '' ? cut(trim($b['name']), 120) : $user['name'];
-    $rescore = $resume !== (string) $user['resume_text'] || json_encode($prefs) !== json_encode($user['prefs']);
+    $squash = fn($t) => preg_replace('/\s+/', ' ', trim((string) $t));
+    $resumeChanged = $squash($resume) !== $squash($user['resume_text']);
+    $rescore = $resumeChanged || json_encode($prefs) !== json_encode($user['prefs']);
     $pdo->prepare('UPDATE users SET name = ?, resume_text = ?, profile = ?, prefs = ? WHERE id = ?')
         ->execute([$name, $resume, json_encode($profile, JSON_UNESCAPED_UNICODE), json_encode($prefs, JSON_UNESCAPED_UNICODE), $user['id']]);
     // Changed rules or resume: re-read open jobs the old rules did not hard-reject. Applied and skipped jobs are left alone.
+    if ($resumeChanged) {
+        // A new resume changes everything built from the old one: re-read open jobs and drop drafts that quote the old resume.
+        $pdo->prepare("UPDATE jobs2 SET draft_subject = NULL, draft_body = NULL, dm_body = NULL, resume_points = NULL, company_note = NULL
+            WHERE user_id = ? AND status IN ('new', 'to_apply')")->execute([$user['id']]);
+        $pdo->prepare("UPDATE jobs2 SET ai_done = 0, ai_tries = 0 WHERE user_id = ? AND ai_done = 1 AND is_job = 1 AND status IN ('new', 'to_apply') AND captured_at >= ?")
+            ->execute([$user['id'], gmdate('Y-m-d H:i:s', time() - 45 * 86400)]);
+        $fresh = user_by('id', $user['id']);
+        me_out($fresh + ['_resume_changed' => true]);
+    }
     if (!empty($b['rescore']) && $rescore) {
         $pdo->prepare("UPDATE jobs2 SET ai_done = 0, ai_tries = 0 WHERE user_id = ? AND ai_done = 1 AND is_job = 1 AND status = 'new'")->execute([$user['id']]);
     }

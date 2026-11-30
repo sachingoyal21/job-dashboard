@@ -101,7 +101,7 @@ if ($me && $me['status'] !== 'active') $me = null;
     <button id="dlgGo" class="primary"></button>
   </div>
 </dialog>
-<script src="assets/app.js?v=3"></script>
+<script src="assets/app.js?v=4"></script>
 <?php endif; ?>
 </body>
 </html>

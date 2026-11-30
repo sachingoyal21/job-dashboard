@@ -22,7 +22,7 @@ $all = !empty($_GET['all']);
 $where = $all
     ? '(ai_done <> 1 OR is_job = 1)'
     : "(ai_done <> 1 OR tag IN ('best_fit', 'close_fit', 'maybe_fit') OR (is_job = 1 AND status <> 'new'))";
-$st = $pdo->prepare("SELECT $cols FROM jobs2 WHERE user_id = ? AND $where ORDER BY captured_at DESC LIMIT 1500");
+$st = $pdo->prepare("SELECT $cols FROM jobs2 WHERE user_id = ? AND dup_of IS NULL AND $where ORDER BY captured_at DESC LIMIT 1500");
 $st->execute([$user['id']]);
 $out = [];
 foreach ($st->fetchAll() as $r) {
@@ -32,7 +32,7 @@ foreach ($st->fetchAll() as $r) {
     $r['match_score'] = $r['match_score'] === null ? null : (int) $r['match_score'];
     $out[] = $r;
 }
-$c = $pdo->prepare("SELECT COALESCE(tag, 'none') AS t, COUNT(*) AS n FROM jobs2 WHERE user_id = ? AND ai_done = 1 AND is_job = 1 GROUP BY tag");
+$c = $pdo->prepare("SELECT COALESCE(tag, 'none') AS t, COUNT(*) AS n FROM jobs2 WHERE user_id = ? AND ai_done = 1 AND is_job = 1 AND dup_of IS NULL GROUP BY tag");
 $c->execute([$user['id']]);
 $counts = [];
 foreach ($c->fetchAll() as $row) $counts[$row['t']] = (int) $row['n'];

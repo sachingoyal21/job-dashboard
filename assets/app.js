@@ -261,7 +261,7 @@ async function renderSettings() {
     remote: el('input', { type: 'checkbox', checked: p.remote_ok }), six: el('input', { type: 'checkbox', checked: p.reject_six_day }), web: el('input', { type: 'checkbox', checked: p.web_search }),
     expMin: el('input', { type: 'number', min: 0, max: 50, step: 0.5, value: p.exp_min }), expMax: el('input', { type: 'number', min: 0, max: 50, step: 0.5, value: p.exp_max }),
     minMatch: el('input', { type: 'number', min: 0, max: 100, value: p.min_match }),
-    searches: el('textarea', { rows: 5 }, p.searches.join('\n')), watch: el('textarea', { rows: 5, placeholder: 'greenhouse:companyslug Company name\nlever:companyslug Company name' }, p.watchlist.join('\n')),
+    searches: el('textarea', { rows: 5 }, p.searches.join('\n')), watch: el('textarea', { rows: 5, placeholder: 'Press "Suggest companies for my profile", or add lines like greenhouse:companyslug Company name' }, p.watchlist.join('\n')),
     feedMin: el('input', { type: 'number', min: 0, max: 30, value: p.feed_minutes }), searchMin: el('input', { type: 'number', min: 0, max: 30, value: p.search_minutes })
   };
   const msg = el('span', { class: 'muted' });
@@ -273,8 +273,39 @@ async function renderSettings() {
   });
   const save = async (rescore) => {
     msg.textContent = 'Saving…';
-    try { me = await api('me.php', { action: 'save', rescore, ...collect() }); msg.textContent = rescore ? 'Saved. Open jobs will be re-read with the new settings.' : 'Saved.'; }
-    catch (e) { msg.textContent = e.message; }
+    try {
+      me = await api('me.php', { action: 'save', rescore, ...collect() });
+      if (!me.resume_changed) { msg.textContent = rescore ? 'Saved. Open jobs will be re-read with the new settings.' : 'Saved.'; return; }
+      msg.textContent = 'New resume saved. Rebuilding your profile, LinkedIn searches and company watchlist from it… about a minute.';
+      const r = await api('me.php', { action: 'retarget' });
+      f.summary.value = r.summary || f.summary.value;
+      f.searches.value = (r.searches || []).join('\n');
+      f.watch.value = (r.watchlist || []).join('\n');
+      msg.textContent = 'Done. Profile, searches and watchlist now follow the new resume. Open jobs are being re-read and old drafts were cleared.';
+    } catch (e) { msg.textContent = e.message; }
+  };
+  const upload = el('input', { type: 'file', accept: '.pdf,.docx,.txt', hidden: true, onchange: async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    if (file.size > 6000000) { msg.textContent = 'That file is larger than 6 MB.'; return; }
+    msg.textContent = 'Reading ' + file.name + '…';
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+      const r = await api('me.php', { action: 'extract_resume', filename: file.name, data: btoa(bin) });
+      f.resume.value = r.text;
+      msg.textContent = 'Resume text loaded from ' + file.name + '. Check it, then press Save to switch your matching and drafts to it.';
+    } catch (err) { msg.textContent = err.message; }
+    e.target.value = '';
+  } });
+  const suggest = async () => {
+    msg.textContent = 'Looking for companies that hire for your profile in your locations and checking their careers pages… about a minute.';
+    try {
+      const r = await api('me.php', { action: 'suggest_watchlist' });
+      f.watch.value = (r.watchlist || []).join('\n');
+      msg.textContent = r.companies.length ? 'Added: ' + r.companies.join(' · ') : 'No company with a readable careers board and open roles in your locations was found this time.';
+    } catch (e) { msg.textContent = e.message; }
   };
   const build = async () => {
     await save(false);
@@ -308,9 +339,10 @@ async function renderSettings() {
   root.textContent = '';
   root.append(el('div', { class: 'settings' },
     el('div', { class: 'panel' }, el('h2', {}, 'Your resume'),
-      el('p', { class: 'muted' }, 'Jobs are matched against this text, and drafts use only facts from it. Paste the full resume as plain text.'),
-      field('Name', f.name), field('Resume', f.resume),
-      el('div', { class: 'actions' }, el('button', { onclick: build }, 'Build my profile with AI')),
+      el('p', { class: 'muted' }, 'Jobs are matched against this text, and drafts use only facts from it. Upload a PDF, Word or text file, or paste the text. Saving a changed resume rebuilds your profile, searches and watchlist, re-reads open jobs and clears old drafts.'),
+      field('Name', f.name),
+      el('div', { class: 'actions' }, upload, el('button', { class: 'primary', onclick: () => upload.click() }, 'Upload resume'), el('button', { onclick: build }, 'Rebuild profile summary')),
+      field('Resume', f.resume),
       field('Profile summary', f.summary, 'Written by the AI from your resume. Edit freely.'),
       el('div', { class: 'three' }, field('Phone', f.phone), field('Email', f.email), field('LinkedIn', f.linkedin))),
     el('div', { class: 'panel' }, el('h2', {}, 'Matching rules'),
@@ -323,7 +355,8 @@ async function renderSettings() {
       field('LinkedIn searches', f.searches, 'One per line, up to 6. The extension scrolls your feed first, then these.'),
       el('div', { class: 'three' }, field('Feed minutes', f.feedMin), field('Search minutes (total)', f.searchMin), el('span', {})),
       el('label', { class: 'check' }, f.web, ' Daily AI web search for recent openings'),
-      field('Company watchlist', f.watch, 'One per line: greenhouse:slug Name or lever:slug Name. Checked daily for new roles in your locations.')),
+      field('Company watchlist', f.watch, 'Checked daily for new roles in your locations. One per line: greenhouse:slug Name, lever:slug Name or ashby:slug Name.'),
+      el('div', { class: 'actions' }, el('button', { onclick: suggest }, 'Suggest companies for my profile'))),
     el('div', { class: 'actions sticky' }, el('button', { class: 'primary', onclick: () => save(false) }, 'Save'), el('button', { onclick: () => save(true) }, 'Save and re-read open jobs'), msg),
     ext,
     el('div', { class: 'panel' }, el('h2', {}, 'Account'),

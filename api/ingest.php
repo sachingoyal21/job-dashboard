@@ -18,11 +18,13 @@ $jobs = array_slice($jobs, 0, 50);
 
 $pdo = db();
 $find = $pdo->prepare('SELECT post_text FROM jobs2 WHERE id = ?');
+$same = $pdo->prepare('SELECT id, post_text FROM jobs2 WHERE user_id = ? AND fp = ? AND dup_of IS NULL AND id <> ? LIMIT 1');
 $ins = $pdo->prepare('INSERT INTO jobs2 (id, user_id, post_id, url, author, headline, author_url, posted_ago, post_text, card_text,
-    emails, phones, links, job_links, source, job_score, captured_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
+    emails, phones, links, job_links, source, job_score, captured_at, updated_at, fp) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
 $upd = $pdo->prepare('UPDATE jobs2 SET post_text = ?, emails = ?, phones = ?, links = ?, job_links = ?, ai_done = 0, ai_tries = 0, updated_at = ? WHERE id = ?');
 $added = 0;
 $updated = 0;
+$dupes = 0;
 $url = fn($u) => is_string($u) && preg_match('~^https?://~i', $u) ? cut($u, 2000) : '';
 foreach ($jobs as $j) {
     if (!is_array($j) || empty($j['id']) || !is_string($j['id']) || empty($j['text']) || !is_string($j['text'])) continue;
@@ -33,12 +35,25 @@ foreach ($jobs as $j) {
     foreach (['emails', 'phones', 'links', 'jobLinks'] as $k) $lists[$k] = json_encode(array_slice(arr($j[$k] ?? []), 0, 20));
     $find->execute([$id]);
     $old = $find->fetchColumn();
+    $fp = fingerprint((string) ($j['author'] ?? ''), $text);
+    if ($old === false) {
+        // The same post seen earlier under a different id (LinkedIn gives no stable id on the new layout).
+        $same->execute([$user['id'], $fp, $id]);
+        if ($twin = $same->fetch()) {
+            $dupes++;
+            if (mb_strlen($text) > mb_strlen((string) $twin['post_text']) + 40) {
+                $upd->execute([$text, $lists['emails'], $lists['phones'], $lists['links'], $lists['jobLinks'], now(), $twin['id']]);
+                $updated++;
+            }
+            continue;
+        }
+    }
     if ($old === false) {
         $ins->execute([
             $id, $user['id'], $postId, $url($j['url'] ?? ''), cut((string) ($j['author'] ?? ''), 250), cut((string) ($j['headline'] ?? ''), 500),
             $url($j['authorUrl'] ?? ''), cut((string) ($j['postedAgo'] ?? ''), 40), $text, cut((string) ($j['cardText'] ?? ''), 2000),
             $lists['emails'], $lists['phones'], $lists['links'], $lists['jobLinks'], ($j['source'] ?? '') === 'search' ? 'search' : 'feed',
-            (int) ($j['jobScore'] ?? 0), now(), now(),
+            (int) ($j['jobScore'] ?? 0), now(), now(), $fp,
         ]);
         $added++;
     } elseif (mb_strlen($text) > mb_strlen((string) $old) + 40) {
@@ -47,4 +62,4 @@ foreach ($jobs as $j) {
         $updated++;
     }
 }
-json_out(['ok' => true, 'added' => $added, 'updated' => $updated]);
+json_out(['ok' => true, 'added' => $added, 'updated' => $updated, 'duplicates' => $dupes]);

@@ -4,7 +4,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/ai.php';
 
 /** Fetches a public web page. Refuses private or local addresses. */
-function safe_fetch(string $url, int $timeout = 12): string
+function safe_fetch(string $url, int $timeout = 12, int $maxBytes = 1500000): string
 {
     $parts = parse_url($url);
     if (!$parts || !in_array(strtolower($parts['scheme'] ?? ''), ['http', 'https'], true) || empty($parts['host'])) return '';
@@ -19,9 +19,9 @@ function safe_fetch(string $url, int $timeout = 12): string
         CURLOPT_FOLLOWLOCATION => true, CURLOPT_MAXREDIRS => 3, CURLOPT_TIMEOUT => $timeout, CURLOPT_CONNECTTIMEOUT => 6,
         CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS, CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
         CURLOPT_USERAGENT => 'Mozilla/5.0 (compatible; JobDashboard/2.0)', CURLOPT_HTTPHEADER => ['Accept: text/html,application/json'],
-        CURLOPT_WRITEFUNCTION => function ($ch, $chunk) use (&$buf) {
+        CURLOPT_WRITEFUNCTION => function ($ch, $chunk) use (&$buf, $maxBytes) {
             $buf .= $chunk;
-            return strlen($buf) > 1500000 ? 0 : strlen($chunk);
+            return strlen($buf) > $maxBytes ? 0 : strlen($chunk);
         },
     ]);
     curl_exec($ch);
@@ -55,14 +55,6 @@ function add_job(array $user, string $key, string $source, array $j): bool
     return true;
 }
 
-function location_terms(array $prefs): array
-{
-    $terms = array_merge($prefs['locations_preferred'], $prefs['locations_ok']);
-    if (!empty($prefs['remote_ok'])) $terms[] = 'remote';
-    foreach ($terms as $t) if (stripos($t, 'gurugram') !== false) $terms[] = 'Gurgaon';
-    return array_values(array_unique(array_filter(array_map('trim', $terms))));
-}
-
 /** Daily AI web search for recent openings that fit the resume. Returns the number of new jobs added. */
 function websearch_jobs(array $user): int
 {
@@ -71,11 +63,12 @@ function websearch_jobs(array $user): int
     if (!empty($p['remote_ok'])) $where .= ', or fully remote for people in ' . $p['country'];
     $system = "You find current job openings for one job seeker using web search. Only report openings you saw in search results, with their real URLs. Never invent a job or a link.";
     $ask = candidate_block($user) . "\n\nLocations: $where\nExperience range the candidate applies to: {$p['exp_min']} to {$p['exp_max']} years\nToday: " . gmdate('Y-m-d') . "\n\n"
-        . "Search for job openings posted in the last 7 days that this person could do well, judged by the work described, not only the job title. "
-        . "Run several different searches (different role names the resume supports, each location, remote). Prefer company career pages and applicant-tracking pages "
-        . "(greenhouse, lever, ashby, workday, smartrecruiters and similar). Skip aggregators that hide the description behind a login.\n\n"
-        . "Return up to 10 openings, each in this exact form, and nothing else:\n<job>\ntitle: \ncompany: \nlocation: \nposted: (date or \"3 days ago\", or unknown)\nurl: \nabout: (2-4 sentences on responsibilities and requirements, from the page)\n</job>";
-    $tools = [['type' => 'web_search_20250305', 'name' => 'web_search', 'max_uses' => 6, 'blocked_domains' => ['linkedin.com', 'naukri.com']]];
+        . "Search for job openings posted in the last 14 days that this person could do well, judged by the work described, not only the job title. "
+        . "Run several different searches (different role names the resume supports, each location, remote; add words like \"careers\", \"greenhouse\", \"lever\", \"ashby\" to reach company pages). "
+        . "Report an opening ONLY if the result is the company's own careers page or an applicant-tracking page for one specific job (greenhouse, lever, ashby, workday, smartrecruiters, darwinbox, keka and similar). "
+        . "Do not report job-board or aggregator listings, search-result pages, or pages listing many jobs. Leave out anything whose location does not match.\n\n"
+        . "Return up to 10 openings, each in this exact form, and nothing else:\n<job>\ntitle: \ncompany: \nlocation: \nposted: (a date or \"3 days ago\" if the page shows it, otherwise the single word unknown)\nurl: \nabout: (2-4 sentences on responsibilities and requirements, from the page)\n</job>";
+    $tools = [['type' => 'web_search_20250305', 'name' => 'web_search', 'max_uses' => 6, 'blocked_domains' => ['linkedin.com', 'naukri.com', 'jooble.org', 'jobsfrontrunner.com', 'talent.com', 'jobrapido.com', 'simplyhired.co.in', 'glassdoor.co.in', 'indeed.com']]];
     $raw = claude($user, 'websearch', $system, $ask, 10000, $tools);
     preg_match_all('~<job>(.*?)</job>~s', $raw, $m);
     $added = 0;
@@ -85,7 +78,8 @@ function websearch_jobs(array $user): int
             $f[$k] = preg_match('~^\s*' . $k . ':\s*(.+?)\s*(?=^\s*(?:title|company|location|posted|url|about):|\z)~ims', $block, $mm) ? trim($mm[1]) : '';
         }
         if (!preg_match('~^https?://~i', $f['url']) || $f['title'] === '') continue;
-        if (preg_match('~(^|\.)(linkedin|naukri)\.com$~i', (string) parse_url($f['url'], PHP_URL_HOST))) continue;
+        if (preg_match('~(^|\.)(linkedin\.com|naukri\.com|jooble\.org|talent\.com|indeed\.com)$~i', (string) parse_url($f['url'], PHP_URL_HOST))) continue;
+        if (mb_strlen($f['posted']) > 30) $f['posted'] = 'unknown';
         $page = html_to_text(safe_fetch($f['url']));
         $bodyText = mb_strlen($page) > 800 ? cut($page, 9000) : $f['about'];
         $text = "{$f['title']}\nCompany: {$f['company']}\nLocation: {$f['location']}\nPosted: {$f['posted']}\n\n$bodyText";
@@ -94,43 +88,76 @@ function websearch_jobs(array $user): int
     return $added;
 }
 
-/** Checks the user's company watchlist (Greenhouse and Lever public job boards). Returns the number of new jobs added. */
+/**
+ * Reads one public careers board (Greenhouse, Lever or Ashby).
+ * Returns null if the board does not exist, else a list of [id, title, loc, when, url, text].
+ */
+function board_jobs(string $type, string $slug, bool $withText = true): ?array
+{
+    if (!preg_match('/^[A-Za-z0-9_.-]{1,60}$/', $slug)) return null;
+    $out = [];
+    if ($type === 'greenhouse') {
+        $data = json_decode(safe_fetch("https://boards-api.greenhouse.io/v1/boards/$slug/jobs" . ($withText ? '?content=true' : ''), 25, 12000000), true);
+        if (!is_array($data) || !isset($data['jobs'])) return null;
+        foreach ((array) $data['jobs'] as $j) {
+            $out[] = ['id' => (string) ($j['id'] ?? ''), 'title' => (string) ($j['title'] ?? ''), 'loc' => (string) ($j['location']['name'] ?? ''),
+                'when' => strtotime((string) ($j['updated_at'] ?? '')) ?: 0, 'url' => (string) ($j['absolute_url'] ?? ''),
+                'text' => $withText ? html_to_text(html_entity_decode((string) ($j['content'] ?? ''), ENT_QUOTES | ENT_HTML5, 'UTF-8')) : ''];
+        }
+    } elseif ($type === 'lever') {
+        $data = json_decode(safe_fetch("https://api.lever.co/v0/postings/$slug?mode=json", 25, 12000000), true);
+        if (!is_array($data) || isset($data['ok']) || ($data && !isset($data[0]))) return null;
+        foreach ($data as $j) {
+            if (!is_array($j)) continue;
+            $lists = '';
+            if ($withText) foreach ((array) ($j['lists'] ?? []) as $l) $lists .= "\n" . ($l['text'] ?? '') . "\n" . html_to_text((string) ($l['content'] ?? ''));
+            $out[] = ['id' => (string) ($j['id'] ?? ''), 'title' => (string) ($j['text'] ?? ''),
+                'loc' => trim((string) ($j['categories']['location'] ?? '') . ' ' . implode(' ', (array) ($j['categories']['allLocations'] ?? [])) . ' ' . (string) ($j['workplaceType'] ?? '')),
+                'when' => (int) (($j['createdAt'] ?? 0) / 1000), 'url' => (string) ($j['hostedUrl'] ?? ''),
+                'text' => $withText ? (string) ($j['descriptionPlain'] ?? '') . $lists : ''];
+        }
+    } elseif ($type === 'ashby') {
+        $data = json_decode(safe_fetch("https://api.ashbyhq.com/posting-api/job-board/$slug", 25, 12000000), true);
+        if (!is_array($data) || !isset($data['jobs'])) return null;
+        foreach ((array) $data['jobs'] as $j) {
+            $more = [];
+            foreach ((array) ($j['secondaryLocations'] ?? []) as $sl) $more[] = is_array($sl) ? (string) ($sl['location'] ?? '') : (string) $sl;
+            $out[] = ['id' => (string) ($j['id'] ?? ''), 'title' => (string) ($j['title'] ?? ''),
+                'loc' => trim((string) ($j['location'] ?? '') . ' ' . implode(' ', $more) . (!empty($j['isRemote']) ? ' remote' : '')),
+                'when' => strtotime((string) ($j['publishedAt'] ?? '')) ?: 0, 'url' => (string) ($j['jobUrl'] ?? ''),
+                'text' => $withText ? (string) ($j['descriptionPlain'] ?? '') : ''];
+        }
+    } else {
+        return null;
+    }
+    return $out;
+}
+
+/** True when a board job's location is one of the user's cities, or remote within the user's country. */
+function location_fits(string $loc, array $prefs): bool
+{
+    foreach (array_merge($prefs['locations_preferred'], $prefs['locations_ok']) as $t) {
+        if ($t !== '' && stripos($loc, $t) !== false) return true;
+        if (stripos($t, 'gurugram') !== false && stripos($loc, 'gurgaon') !== false) return true;
+    }
+    $country = (string) ($prefs['country'] ?? '');
+    return !empty($prefs['remote_ok']) && $country !== '' && stripos($loc, $country) !== false && stripos($loc, 'remote') !== false;
+}
+
+/** Checks the user's company watchlist. Returns the number of new jobs added. */
 function watchlist_jobs(array $user): int
 {
-    $terms = location_terms($user['prefs']);
-    $country = (string) ($user['prefs']['country'] ?? 'India');
-    $fits = function (string $loc) use ($terms, $country): bool {
-        foreach ($terms as $t) if (stripos($loc, $t) !== false) return true;
-        return $country !== '' && stripos($loc, $country) !== false;
-    };
     $added = 0;
-    $cutoff = time() - 14 * 86400;
+    $cutoff = time() - 21 * 86400;
     foreach (array_slice((array) $user['prefs']['watchlist'], 0, 25) as $w) {
-        if (!is_array($w) || !preg_match('/^[A-Za-z0-9_-]{1,60}$/', (string) ($w['slug'] ?? ''))) continue;
+        if (!is_array($w)) continue;
         $name = (string) ($w['name'] ?? $w['slug']);
         $n = 0;
-        if (($w['type'] ?? '') === 'greenhouse') {
-            $data = json_decode(safe_fetch("https://boards-api.greenhouse.io/v1/boards/{$w['slug']}/jobs?content=true", 25), true);
-            foreach ((array) ($data['jobs'] ?? []) as $j) {
-                if ($n >= 15) break;
-                $loc = (string) ($j['location']['name'] ?? '');
-                $when = strtotime((string) ($j['updated_at'] ?? '')) ?: 0;
-                if (!$fits($loc) || $when < $cutoff) continue;
-                $text = "{$j['title']}\nCompany: $name\nLocation: $loc\n\n" . cut(html_to_text(html_entity_decode((string) ($j['content'] ?? ''), ENT_QUOTES | ENT_HTML5, 'UTF-8')), 9000);
-                if (add_job($user, "gh:{$w['slug']}:{$j['id']}", 'careers', ['url' => (string) ($j['absolute_url'] ?? ''), 'company' => $name, 'posted' => gmdate('j M', $when), 'text' => $text])) { $added++; $n++; }
-            }
-        } elseif (($w['type'] ?? '') === 'lever') {
-            $data = json_decode(safe_fetch("https://api.lever.co/v0/postings/{$w['slug']}?mode=json", 25), true);
-            foreach ((array) $data as $j) {
-                if ($n >= 15 || !is_array($j)) break;
-                $loc = (string) ($j['categories']['location'] ?? '') . ' ' . (string) ($j['workplaceType'] ?? '');
-                $when = (int) (($j['createdAt'] ?? 0) / 1000);
-                if (!$fits($loc) || $when < $cutoff) continue;
-                $lists = '';
-                foreach ((array) ($j['lists'] ?? []) as $l) $lists .= "\n" . ($l['text'] ?? '') . "\n" . html_to_text((string) ($l['content'] ?? ''));
-                $text = "{$j['text']}\nCompany: $name\nLocation: $loc\n\n" . cut((string) ($j['descriptionPlain'] ?? '') . $lists, 9000);
-                if (add_job($user, "lv:{$w['slug']}:{$j['id']}", 'careers', ['url' => (string) ($j['hostedUrl'] ?? ''), 'company' => $name, 'posted' => gmdate('j M', $when), 'text' => $text])) { $added++; $n++; }
-            }
+        foreach (board_jobs((string) ($w['type'] ?? ''), (string) ($w['slug'] ?? '')) ?? [] as $j) {
+            if ($n >= 12) break;
+            if ($j['when'] < $cutoff || !location_fits($j['loc'], $user['prefs'])) continue;
+            $text = "{$j['title']}\nCompany: $name\nLocation: {$j['loc']}\n\n" . cut($j['text'], 9000);
+            if (add_job($user, "{$w['type']}:{$w['slug']}:{$j['id']}", 'careers', ['url' => $j['url'], 'company' => $name, 'posted' => gmdate('j M', $j['when']), 'text' => $text])) { $added++; $n++; }
         }
     }
     return $added;
@@ -139,11 +166,40 @@ function watchlist_jobs(array $user): int
 function parse_watchlist($v): array
 {
     $out = [];
-    foreach (str_list($v, 25, 120) as $line) {
-        // "greenhouse:slug Company name" or "lever:slug Company name"
-        if (preg_match('/^(greenhouse|lever)\s*:\s*([A-Za-z0-9_-]{1,60})\s*(.*)$/i', $line, $m)) {
+    $seen = [];
+    foreach (str_list($v, 30, 120) as $line) {
+        // "greenhouse:slug Company name", "lever:slug Company name" or "ashby:slug Company name"
+        if (preg_match('/^(greenhouse|lever|ashby)\s*:\s*([A-Za-z0-9_.-]{1,60})\s*(.*)$/i', $line, $m) && empty($seen[strtolower($m[1] . $m[2])])) {
+            $seen[strtolower($m[1] . $m[2])] = 1;
             $out[] = ['type' => strtolower($m[1]), 'slug' => $m[2], 'name' => trim($m[3]) ?: $m[2]];
         }
     }
-    return $out;
+    return array_slice($out, 0, 25);
+}
+
+/**
+ * Suggests companies for the watchlist from the user's resume and locations, then checks each one's live careers board.
+ * Only boards that exist and currently list at least one job in the user's locations are kept.
+ */
+function suggest_watchlist(array $user): array
+{
+    $p = $user['prefs'];
+    $where = implode(', ', array_merge($p['locations_preferred'], $p['locations_ok'])) ?: $p['country'];
+    $raw = claude($user, 'watchlist', 'You find companies for a job seeker to watch. Use web search and report only companies whose careers-board address you saw in results.',
+        candidate_block($user) . "\n\nLocations: $where" . (!empty($p['remote_ok']) ? ", or fully remote in {$p['country']}" : '') . "\n\n"
+        . "Find companies, including multinationals, that hire for the kind of roles this resume fits AND have offices in these locations or hire remotely in {$p['country']}, "
+        . "AND publish their jobs on Greenhouse, Lever or Ashby. Their board addresses look like boards.greenhouse.io/SLUG, job-boards.greenhouse.io/SLUG, jobs.lever.co/SLUG or jobs.ashbyhq.com/SLUG. "
+        . "Search with queries such as \"boards.greenhouse.io Gurugram product manager\", \"jobs.lever.co India remote\", \"jobs.ashbyhq.com India\".\n\n"
+        . "Return up to 30 lines inside <companies></companies>, one per line, exactly as: type:SLUG Company name (type is greenhouse, lever or ashby; SLUG exactly as in the address).",
+        6000, [['type' => 'web_search_20250305', 'name' => 'web_search', 'max_uses' => 6]]);
+    $checked = [];
+    foreach (array_slice(parse_watchlist(tag_of($raw, 'companies')), 0, 25) as $w) {
+        $jobs = board_jobs($w['type'], $w['slug'], false);
+        if ($jobs === null) continue;
+        $n = 0;
+        foreach ($jobs as $j) if (location_fits($j['loc'], $p)) $n++;
+        if ($n > 0) $checked[] = $w + ['open' => $n];
+    }
+    usort($checked, fn($a, $b) => $b['open'] <=> $a['open']);
+    return array_slice($checked, 0, 15);
 }

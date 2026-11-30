@@ -43,14 +43,19 @@ function default_prefs(): array
 // ---------- Database ----------
 function db(): PDO
 {
-    static $pdo = null;
+    static $pdo = null, $last = 0, $migrated = false;
+    // Shared hosting drops idle database connections; after a long AI or web call, check and reconnect.
+    if ($pdo !== null && time() - $last > 8) {
+        try { $pdo->query('SELECT 1'); } catch (Throwable $e) { $pdo = null; }
+    }
+    $last = time();
     if ($pdo !== null) return $pdo;
     $c = cfg();
     $pdo = new PDO($c['db_dsn'], $c['db_user'] ?? null, $c['db_pass'] ?? null, [
         PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
         PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
     ]);
-    migrate($pdo);
+    if (!$migrated) { migrate($pdo); $migrated = true; }
     return $pdo;
 }
 
@@ -60,7 +65,8 @@ function migrate(PDO $pdo): void
     $tail = $mysql ? ' DEFAULT CHARSET=utf8mb4' : '';
     $pdo->exec('CREATE TABLE IF NOT EXISTS meta (k VARCHAR(40) NOT NULL PRIMARY KEY, v TEXT)' . $tail);
     $ver = (int) $pdo->query("SELECT v FROM meta WHERE k = 'schema'")->fetchColumn();
-    if ($ver >= 2) return;
+    if ($ver >= 3) return;
+    if ($ver >= 2) { migrate_v3($pdo, $tail); return; }
 
     $pdo->exec('CREATE TABLE IF NOT EXISTS users (
         id VARCHAR(32) NOT NULL PRIMARY KEY, username VARCHAR(60) NOT NULL, name VARCHAR(120), password_hash VARCHAR(255),
@@ -131,6 +137,48 @@ function migrate(PDO $pdo): void
     }
     $pdo->exec("DELETE FROM meta WHERE k = 'schema'");
     $pdo->exec("INSERT INTO meta (k, v) VALUES ('schema', '2')");
+    migrate_v3($pdo, $tail);
+}
+
+/** Same post collected twice (short and expanded text, or two sessions) gets the same fingerprint. */
+function fingerprint(?string $author, ?string $text): string
+{
+    $norm = fn($s) => preg_replace('/[^\p{L}\p{N}]+/u', '', mb_strtolower((string) $s)) ?? '';
+    return sha1($norm($author) . '|' . mb_substr($norm($text), 0, 70));
+}
+
+function migrate_v3(PDO $pdo, string $tail): void
+{
+    foreach (['ALTER TABLE jobs2 ADD COLUMN fp VARCHAR(40)', 'ALTER TABLE jobs2 ADD COLUMN dup_of VARCHAR(40)', 'CREATE INDEX jobs2_fp ON jobs2 (user_id, fp)'] as $sql) {
+        try { $pdo->exec($sql); } catch (Throwable $e) { /* already there */ }
+    }
+    $pdo->exec('CREATE TABLE IF NOT EXISTS company_notes (ckey VARCHAR(190) NOT NULL PRIMARY KEY, note TEXT, at DATETIME)' . $tail);
+    // Fingerprint existing LinkedIn posts and fold duplicates into one (the applied or longest copy is kept).
+    $groups = [];
+    $setFp = $pdo->prepare('UPDATE jobs2 SET fp = ? WHERE id = ?');
+    foreach ($pdo->query("SELECT id, user_id, author, post_text, status FROM jobs2 WHERE fp IS NULL AND source IN ('feed', 'search')")->fetchAll() as $r) {
+        $fp = fingerprint($r['author'], $r['post_text']);
+        $setFp->execute([$fp, $r['id']]);
+        $groups[$r['user_id'] . '|' . $fp][] = $r;
+    }
+    $dup = $pdo->prepare('UPDATE jobs2 SET dup_of = ? WHERE id = ?');
+    foreach ($groups as $rows) {
+        if (count($rows) < 2) continue;
+        usort($rows, fn($a, $b) => [$b['status'] !== 'new', mb_strlen((string) $b['post_text'])] <=> [$a['status'] !== 'new', mb_strlen((string) $a['post_text'])]);
+        foreach (array_slice($rows, 1) as $r) $dup->execute([$rows[0]['id'], $r['id']]);
+    }
+    // Same opening posted by different people: same company and role. Keep the applied or best-scored copy.
+    $groups = [];
+    foreach ($pdo->query("SELECT id, user_id, company, role, status, match_score FROM jobs2 WHERE ai_done = 1 AND is_job = 1 AND dup_of IS NULL AND company <> '' AND role <> ''")->fetchAll() as $r) {
+        $groups[$r['user_id'] . '|' . mb_strtolower(trim($r['company'])) . '|' . mb_strtolower(trim($r['role']))][] = $r;
+    }
+    foreach ($groups as $rows) {
+        if (count($rows) < 2) continue;
+        usort($rows, fn($a, $b) => [$b['status'] !== 'new', (int) $b['match_score']] <=> [$a['status'] !== 'new', (int) $a['match_score']]);
+        foreach (array_slice($rows, 1) as $r) if ($r['status'] === 'new') $dup->execute([$rows[0]['id'], $r['id']]);
+    }
+    $pdo->exec("DELETE FROM meta WHERE k = 'schema'");
+    $pdo->exec("INSERT INTO meta (k, v) VALUES ('schema', '3')");
 }
 
 // ---------- HTTP helpers ----------
