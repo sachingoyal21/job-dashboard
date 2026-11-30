@@ -74,7 +74,8 @@ $name = $me ? ($me['name'] ?: $me['username']) : '';
       <div class="head">
         <div><h1>Jobs</h1><p id="stats">Openings matched against your resume.</p></div>
         <div class="grow"></div>
-        <button id="btnFind"><?= ico('M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16M21 21l-4.35-4.35') ?>Find jobs on the web</button>
+        <button id="btnFind"><?= ico('M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16M21 21l-4.35-4.35') ?>Search the web</button>
+        <button id="btnTargets"><?= ico('M3 21h18M5 21V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16M9 7h1M14 7h1M9 11h1M14 11h1') ?>Check target companies</button>
       </div>
       <div id="tabs" class="tabs"></div>
       <div class="filters">
@@ -127,7 +128,7 @@ $name = $me ? ($me['name'] ?: $me['username']) : '';
   </div>
 </dialog>
 <div id="toast" role="status"></div>
-<script src="assets/app.js?v=6"></script>
+<script src="assets/app.js?v=7"></script>
 </body>
 <?php endif; ?>
 </html>

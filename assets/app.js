@@ -195,7 +195,7 @@ function render() {
   if (!rows.length) {
     list.append(jobs.length
       ? emptyState('inbox', 'Nothing here', 'No jobs match this tab and these filters. Try another tab or widen the filters.')
-      : emptyState('inbox', 'No jobs yet', 'Run the extension on LinkedIn, or press "Find jobs on the web" to search for recent openings.'));
+      : emptyState('inbox', 'No jobs yet', 'Run the extension on LinkedIn, or press "Search the web" to search for recent openings.'));
   } else {
     list.append(el('div', { class: 'listbox' }, rows.slice(0, 200).map(row)));
   }
@@ -408,11 +408,11 @@ async function renderSettings() {
       el('label', { class: 'check' }, f.six, ' Reject 6-day work weeks'),
       el('div', { class: 'three' }, field('Reject jobs asking less than (years)', f.expMin), field('Reject jobs asking more than (years)', f.expMax), field('Minimum match %', f.minMatch)),
       el('p', { class: 'muted' }, 'Jobs in any other city are rejected. A job passes experience unless its maximum is below your lower number or its minimum is above your upper number.')),
-    el('div', { class: 'panel', id: 'p-sources' }, el('h2', {}, 'Job sources'), el('p', {}, 'LinkedIn searches, the daily web search and company career boards.'),
+    el('div', { class: 'panel', id: 'p-sources' }, el('h2', {}, 'Job sources'), el('p', {}, 'LinkedIn searches, the web search and company career boards. Nothing runs by itself: each source runs when you press its button.'),
       field('LinkedIn searches', f.searches, 'One per line, up to 6. The extension scrolls your feed first, then these.'),
       el('div', { class: 'three' }, field('Feed minutes', f.feedMin), field('Search minutes (total)', f.searchMin), el('span', {})),
-      el('label', { class: 'check' }, f.web, ' Daily AI web search for recent openings'),
-      field('Company watchlist', f.watch, 'Checked daily for new roles in your locations. One per line: greenhouse:slug Name, lever:slug Name or ashby:slug Name.'),
+      el('label', { class: 'check' }, f.web, ' Include the AI web search when I press "Search the web"'),
+      field('Company watchlist', f.watch, 'Checked for new roles in your locations when you press "Search the web". One per line: greenhouse:slug Name, lever:slug Name or ashby:slug Name.'),
       el('div', { class: 'actions' }, el('button', { onclick: suggest }, 'Suggest companies for my profile'))),
     el('div', { class: 'savebar' }, el('button', { class: 'dark', onclick: () => save(false) }, 'Save'), el('button', { onclick: () => save(true) }, 'Save and re-read open jobs'), msg),
     ext,
@@ -422,6 +422,45 @@ async function renderSettings() {
 }
 
 // ---------- Target companies ----------
+// One click checks the whole list, 8 companies per request, until every company has been looked at.
+const run = { on: false, stop: false, done: 0, total: 0, added: 0, text: '' };
+function runStatus() {
+  for (const id of ['msg', 'tMsg']) { const n = $(id); if (n) n.textContent = run.text; }
+  for (const id of ['btnTargets', 'tCheck']) { const n = $(id); if (n) n.disabled = run.on; }
+  const s = $('tStop'); if (s) s.hidden = !run.on;
+}
+async function checkAllTargets() {
+  if (run.on) return;
+  const m = await api('me.php');
+  const total = m.targets.total;
+  if (!total) { toast('Add companies to your target list first'); return; }
+  const batches = Math.ceil(total / 8);
+  if (!confirm(`Check all ${total} target companies now?\n\nThis takes about ${Math.max(1, Math.round(batches * 1.1))} minutes and costs roughly $${(batches * 0.1).toFixed(2)} in AI usage. Keep this tab open until it finishes.`)) return;
+  Object.assign(run, { on: true, stop: false, done: 0, total, added: 0 });
+  let fails = 0;
+  for (let i = 0; i < batches && !run.stop; i++) {
+    run.text = `Checking companies… ${run.done} of ${total} done, ${run.added} new openings so far.`;
+    runStatus();
+    try {
+      const r = await api('me.php', { action: 'check_targets' });
+      run.done = Math.min(total, run.done + r.checked.length);
+      run.added += r.added;
+      fails = 0;
+    } catch (e) {
+      if (/cap|limit/i.test(e.message) || ++fails >= 3) { run.text = 'Stopped: ' + e.message; break; }
+      i--;
+    }
+  }
+  const stopped = run.stop || run.text.startsWith('Stopped');
+  run.on = false;
+  if (!run.text.startsWith('Stopped')) run.text = '';
+  runStatus();
+  toast(`${stopped ? 'Stopped after' : 'Checked'} ${run.done} companies, ${run.added} new openings`);
+  await load().catch(() => {});
+  scoreLoop();
+  if (!$('v-targets').hidden) renderTargets().catch(() => {});
+}
+
 let tFilter = { chance: 'all', hires: 'all', q: '' };
 async function renderTargets() {
   const root = $('v-targets');
@@ -436,12 +475,9 @@ async function renderTargets() {
     el('div', { class: 'actions' }, el('button', { class: 'dark', onclick: async () => {
       try { await api('me.php', { action: 'save_targets', targets: editor.value }); toast('List saved'); renderTargets(); } catch (e) { msg.textContent = e.message; }
     } }, 'Save list')));
-  const check = el('button', { class: 'dark', onclick: async () => {
-    check.disabled = true;
-    msg.textContent = 'Checking the next 8 companies… about a minute.';
-    try { const r = await api('me.php', { action: 'check_targets' }); toast(`Checked ${r.checked.length} companies, ${r.added} new openings`); renderTargets(); }
-    catch (e) { msg.textContent = e.message; check.disabled = false; }
-  } }, 'Check the next 8 now');
+  msg.id = 'tMsg';
+  const check = el('button', { class: 'dark', id: 'tCheck', onclick: () => checkAllTargets().catch((e) => toast(e.message)) }, 'Check all companies');
+  const stop = el('button', { id: 'tStop', hidden: true, onclick: () => { run.stop = true; run.text = 'Stopping after the current batch…'; runStatus(); } }, 'Stop');
   const body = el('div', {});
   const draw = () => {
     const q = tFilter.q.toLowerCase();
@@ -450,7 +486,7 @@ async function renderTargets() {
     const order = { safe: 0, match: 1, reach: 2 };
     rows.sort((x, y) => (y.found - x.found) || ((order[x.chance] ?? 3) - (order[y.chance] ?? 3)) || (y.priority - x.priority) || x.name.localeCompare(y.name));
     body.textContent = '';
-    if (!rows.length) { body.append(emptyState('building', t.total ? 'No companies match' : 'No target companies yet', t.total ? 'Change the filters to see more of your list.' : 'Press "Edit list" and add the companies you want checked every day.')); return; }
+    if (!rows.length) { body.append(emptyState('building', t.total ? 'No companies match' : 'No target companies yet', t.total ? 'Change the filters to see more of your list.' : 'Press "Edit list" and add the companies you want checked.')); return; }
     body.append(el('div', { class: 'tablebox' }, el('table', {},
       el('tr', {}, ['Company', 'Your chances', 'Hires your kind of role here', 'Roles seen', 'Openings found'].map((h) => el('th', {}, h))),
       rows.map((r) => el('tr', {},
@@ -464,8 +500,8 @@ async function renderTargets() {
   const n = (f) => t.rows.filter(f).length;
   root.textContent = '';
   root.append(
-    pageHead('Target companies', 'Checked for openings that fit your resume, 16 companies a day. Ratings are the AI’s estimate from what it found on the web.',
-      el('button', { onclick: () => { editBox.hidden = !editBox.hidden; } }, 'Edit list'), check),
+    pageHead('Target companies', 'Checked for openings that fit your resume only when you press the button. Ratings are the AI’s estimate from what it found on the web.',
+      el('button', { onclick: () => { editBox.hidden = !editBox.hidden; } }, 'Edit list'), stop, check),
     el('div', { class: 'stats' },
       el('div', { class: 'stat' }, el('b', {}, String(t.total)), el('span', {}, 'companies on your list')),
       el('div', { class: 'stat' }, el('b', {}, String(t.checked)), el('span', {}, 'checked so far')),
@@ -479,6 +515,7 @@ async function renderTargets() {
       msg),
     body);
   draw();
+  runStatus();
 }
 
 // ---------- Admin ----------
@@ -525,11 +562,12 @@ if ($('list')) {
   $('dlgGo').addEventListener('click', () => go().catch((e) => { $('dlgMsg').textContent = e.message; }));
   $('btnFind').addEventListener('click', async () => {
     $('btnFind').disabled = true;
-    $('msg').textContent = 'Searching the web for recent openings… this can take a minute or two.';
+    $('msg').textContent = 'Searching the web and your company career boards… this can take a minute or two.';
     try { const r = await api('me.php', { action: 'find_jobs' }); $('msg').textContent = ''; toast(`Found ${r.web} new from web search and ${r.careers} from company pages`); await load(); }
     catch (e) { $('msg').textContent = e.message; }
     $('btnFind').disabled = false;
   });
+  $('btnTargets').addEventListener('click', () => checkAllTargets().catch((e) => toast(e.message)));
   $('fTag').addEventListener('input', () => { if (['not_fit', 'all'].includes($('fTag').value) && !loadedAll) load().catch(() => {}); else render(); });
   for (const id of ['q', 'fStatus', 'fSource']) $(id).addEventListener('input', render);
   if (!TABS.some(([id]) => id === tab)) tab = 'mail';
