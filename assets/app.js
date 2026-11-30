@@ -145,7 +145,7 @@ function detail(j) {
   const jobLink = link(j.url, ['web', 'careers', 'target'].includes(j.source) ? 'Open job page' : 'Open post') || link(j.author_url, 'Poster profile');
   if (jobLink) a.append(jobLink);
   if (OPEN.includes(j.status)) a.append(el('button', { onclick: () => setStatus(j, 'applied') }, 'Mark applied'), el('button', { onclick: () => setStatus(j, 'skipped') }, 'Skip'));
-  a.append(el('input', { class: 'notes', type: 'text', placeholder: 'Add a note', value: j.notes || '', 'aria-label': 'Notes',
+  a.append(el('input', { class: 'notes', type: 'text', name: 'job-note', autocomplete: 'off', placeholder: 'Add a note', value: j.notes || '', 'aria-label': 'Notes',
     onchange: async (e) => { j.notes = e.target.value; await api('update.php', { id: j.id, notes: j.notes }); toast('Note saved'); } }));
   d.append(a);
   if (j._wantPoints || j._points) d.append(pointsBox(j));
@@ -390,7 +390,7 @@ async function renderSettings() {
       el('label', { class: 'check' }, ok, ' I understand the risk to my LinkedIn account and want to use the extension.'),
       el('button', { onclick: async () => { if (!ok.checked) return; await api('me.php', { action: 'accept_risk' }); renderSettings(); } }, 'Show my extension token')));
   }
-  const pw = el('input', { type: 'password', placeholder: 'New password (8+ characters)' });
+  const pw = el('input', { type: 'password', name: 'new-password', autocomplete: 'new-password', placeholder: 'New password (8+ characters)' });
   const pwMsg = el('span', { class: 'muted' });
 
   root.textContent = '';
@@ -512,7 +512,7 @@ async function renderTargets() {
       el('div', { class: 'stat' }, el('b', {}, String(n((r) => r.chance === 'match' || r.chance === 'safe'))), el('span', {}, 'rated match or safe'))),
     editBox,
     el('div', { class: 'filters' },
-      el('input', { type: 'search', placeholder: 'Search company or role', value: tFilter.q, oninput: (e) => { tFilter.q = e.target.value; draw(); } }),
+      el('input', { type: 'search', name: 'company-filter', autocomplete: 'off', placeholder: 'Search company or role', value: tFilter.q, oninput: (e) => { tFilter.q = e.target.value; draw(); } }),
       sel('chance', [['all', 'Any chance'], ['safe', 'Safe'], ['match', 'Match'], ['reach', 'Reach']]),
       sel('hires', [['all', 'Hiring here: any'], ['yes', 'Yes'], ['no', 'No'], ['unclear', 'Unclear'], ['unchecked', 'Not checked yet']]),
       msg),

@@ -79,7 +79,7 @@ $name = $me ? ($me['name'] ?: $me['username']) : '';
       </div>
       <div id="tabs" class="tabs"></div>
       <div class="filters">
-        <input id="q" type="search" placeholder="Search role, company, notes">
+        <input id="q" name="job-filter" type="search" autocomplete="off" placeholder="Search role, company, notes">
         <select id="fTag" aria-label="Fit">
           <option value="fit">Best, close and maybe fit</option>
           <option value="best_fit">Best fit only</option>
@@ -128,7 +128,7 @@ $name = $me ? ($me['name'] ?: $me['username']) : '';
   </div>
 </dialog>
 <div id="toast" role="status"></div>
-<script src="assets/app.js?v=8"></script>
+<script src="assets/app.js?v=9"></script>
 </body>
 <?php endif; ?>
 </html>
