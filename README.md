@@ -1,10 +1,11 @@
 # Job dashboard
 
-Personal dashboard for job posts collected from LinkedIn by the Feed Job Collector extension.
-PHP + MySQL. Secrets live in `config.php` and `local-secrets.php` on the server only (never in Git).
+Multi-user job dashboard. Collects hiring posts (LinkedIn extension, AI web search, company career boards),
+scores each against the user's resume, and drafts short application messages.
+PHP + MySQL. Secrets and personal data live only on the server (`config.php`, `local-secrets.php`, `local-seed.php`).
 
 - `api/ingest.php` – receives posts from the extension
-- `lib/ai.php`, `lib/rules.php` – AI reading and Best/Close/Maybe fit rules
-- `lib/profile.php` – target titles, experience and locations
-- `cron/score.php` – scores new posts (run by cron)
-- `setup.php` – one-time screen to set the dashboard password and AI key
+- `lib/ai.php` – resume match scoring, drafts, tailored resume points
+- `lib/rules.php` – per-user hard rules and fit tags
+- `lib/sources.php` – web job search and Greenhouse/Lever watchlists
+- `cron/score.php` (every 10 min), `cron/daily.php` (daily web search)

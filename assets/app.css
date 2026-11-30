@@ -48,3 +48,31 @@ dialog { width: min(640px, 94vw); border: 0; border-radius: 12px; padding: 20px;
 dialog::backdrop { background: rgba(0, 0, 0, .4); }
 dialog input, dialog textarea { width: 100%; margin-top: 8px; }
 dialog .row { display: flex; gap: 8px; margin-top: 12px; }
+
+/* v2 */
+#views { display: flex; gap: 4px; padding: 0; }
+#views a { padding: 6px 12px; border-radius: 7px; color: #1d2226; text-decoration: none; }
+#views a.on { background: #eae8e1; font-weight: 600; }
+section > nav { display: flex; gap: 4px; padding: 10px 20px 0; flex-wrap: wrap; }
+.btn.primary { background: #0a66c2; border-color: #0a66c2; color: #fff; }
+.score { font-weight: 700; font-size: 15px; min-width: 44px; }
+.score.best_fit { color: #0b5d2a; } .score.close_fit { color: #0c447c; } .score.maybe_fit { color: #6b4500; } .score.not_fit { color: #7a1f1f; }
+.fitgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin: 8px 0; font-size: 13px; }
+.fitgrid ul { margin: 4px 0 0; padding-left: 18px; }
+.points { margin-top: 10px; background: #faf9f6; border-radius: 8px; padding: 10px; }
+.points pre { white-space: pre-wrap; font: inherit; margin: 0; }
+.settings { padding: 14px 20px 80px; display: grid; gap: 14px; max-width: 980px; }
+.panel { background: #fff; border: 1px solid #e3e1da; border-radius: 10px; padding: 16px; }
+.panel h2 { margin: 0 0 10px; }
+.field { display: grid; gap: 4px; margin-bottom: 12px; font-size: 13px; }
+.field input, .field textarea { width: 100%; }
+.three { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+.check { display: block; margin: 6px 0 10px; }
+.sticky { position: sticky; bottom: 0; background: #f4f3ef; padding: 10px 0; }
+.warn { background: #fdf3d7; border: 1px solid #e6c766; border-radius: 8px; padding: 12px 14px; }
+.warn p { margin: 0 0 8px; }
+code { background: #f1efe8; padding: 2px 6px; border-radius: 5px; word-break: break-all; }
+table { border-collapse: collapse; width: 100%; margin-bottom: 14px; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #eceae3; font-size: 13px; }
+td button { margin-right: 4px; padding: 3px 8px; }
+@media (max-width: 700px) { .three, .fitgrid { grid-template-columns: 1fr; } }

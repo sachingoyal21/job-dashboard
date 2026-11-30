@@ -1,3 +1,5 @@
 config.php
 local-secrets.php
+local-seed.php
+last-ai-error.txt
 *.sqlite

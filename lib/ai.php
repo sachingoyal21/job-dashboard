@@ -3,45 +3,118 @@ declare(strict_types=1);
 require_once __DIR__ . '/bootstrap.php';
 require_once __DIR__ . '/rules.php';
 
-function profile(): array
+const PRICES = ['claude-sonnet-5-5' => [2.0, 10.0], 'claude-haiku-5-5' => [0.1, 0.5], 'claude-opus-5-5' => [4.0, 20.0]];
+const SEARCH_PRICE = 0.01; // USD per web search
+
+class CapReached extends RuntimeException {}
+
+function ai_model(): string
 {
-    static $p = null;
-    return $p ??= require __DIR__ . '/profile.php';
+    return (string) (cfg()['model'] ?? 'claude-sonnet-5-5');
 }
 
-function claude(string $system, string $user, int $maxTokens = 4000): string
+function ai_ready(): bool
+{
+    return !empty(cfg()['anthropic_key']);
+}
+
+function month_cost(string $userId): float
+{
+    $st = db()->prepare('SELECT COALESCE(SUM(cost), 0) FROM usage_log WHERE user_id = ? AND at >= ?');
+    $st->execute([$userId, gmdate('Y-m-01 00:00:00')]);
+    return (float) $st->fetchColumn();
+}
+
+function over_cap(array $user): bool
+{
+    return $user['cap_usd'] !== null && month_cost($user['id']) >= (float) $user['cap_usd'];
+}
+
+function log_usage(string $userId, string $kind, array $data): void
+{
+    $u = $data['usage'] ?? [];
+    $in = (int) ($u['input_tokens'] ?? 0) + (int) ($u['cache_creation_input_tokens'] ?? 0) + (int) ($u['cache_read_input_tokens'] ?? 0);
+    $out = (int) ($u['output_tokens'] ?? 0);
+    $searches = (int) ($u['server_tool_use']['web_search_requests'] ?? 0);
+    $model = (string) ($data['model'] ?? ai_model());
+    $price = PRICES[ai_model()] ?? [2.0, 10.0];
+    foreach (PRICES as $name => $p) if (strpos($model, $name) === 0) $price = $p;
+    $cost = $in / 1e6 * $price[0] + $out / 1e6 * $price[1] + $searches * SEARCH_PRICE;
+    db()->prepare('INSERT INTO usage_log (id, user_id, at, kind, model, tokens_in, tokens_out, searches, cost) VALUES (?,?,?,?,?,?,?,?,?)')
+        ->execute([uid(), $userId, now(), $kind, cut($model, 60), $in, $out, $searches, $cost]);
+}
+
+function ai_handle(array $payload)
 {
     $c = cfg();
     $ch = curl_init($c['ai_endpoint'] ?? 'https://api.anthropic.com/v1/messages');
     curl_setopt_array($ch, [
         CURLOPT_POST => true,
         CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_TIMEOUT => 90,
-        CURLOPT_HTTPHEADER => [
-            'content-type: application/json',
-            'x-api-key: ' . ($c['anthropic_key'] ?? ''),
-            'anthropic-version: 2023-06-01',
-        ],
-        CURLOPT_POSTFIELDS => json_encode([
-            'model' => $c['ai_model'] ?? 'claude-haiku-5-5',
-            'max_tokens' => $maxTokens,
-            'system' => $system,
-            'messages' => [['role' => 'user', 'content' => $user]],
-        ], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE),
+        CURLOPT_TIMEOUT => 150,
+        CURLOPT_HTTPHEADER => ['content-type: application/json', 'x-api-key: ' . ($c['anthropic_key'] ?? ''), 'anthropic-version: 2023-06-01'],
+        CURLOPT_POSTFIELDS => json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE),
     ]);
-    $raw = curl_exec($ch);
-    $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    $err = curl_error($ch);
-    curl_close($ch);
-    if ($raw === false) throw new RuntimeException('AI request failed: ' . $err);
+    return $ch;
+}
+
+function ai_payload(string $system, $messages, int $maxTokens, ?array $tools = null): array
+{
+    $p = ['model' => ai_model(), 'max_tokens' => $maxTokens, 'system' => $system,
+        'messages' => is_string($messages) ? [['role' => 'user', 'content' => $messages]] : $messages];
+    if ($tools) $p['tools'] = $tools;
+    return $p;
+}
+
+/** Decodes one API reply. Returns [data, error]. */
+function ai_decode($raw, int $code, string $curlErr): array
+{
+    if ($raw === false || $raw === null || $raw === '') return [null, 'AI request failed: ' . ($curlErr ?: 'no reply')];
     $data = json_decode((string) $raw, true);
-    if ($code !== 200) throw new RuntimeException('AI error ' . $code . ': ' . ($data['error']['message'] ?? cut((string) $raw, 200)));
+    if ($code !== 200 || !is_array($data)) return [null, 'AI error ' . $code . ': ' . ($data['error']['message'] ?? cut((string) $raw, 200))];
+    return [$data, null];
+}
+
+function ai_text(array $data): string
+{
     $text = '';
-    foreach ($data['content'] ?? [] as $block) if (($block['type'] ?? '') === 'text') $text .= $block['text'];
+    foreach ($data['content'] ?? [] as $b) if (($b['type'] ?? '') === 'text') $text .= $b['text'];
     return $text;
 }
 
-// Pulls the first JSON array/object out of a model reply.
+/** One AI call for one user. Checks the monthly cap first and records the cost. */
+function claude(array $user, string $kind, string $system, string $userMsg, int $maxTokens = 2000, ?array $tools = null): string
+{
+    if (over_cap($user)) throw new CapReached('Your monthly AI limit is used up. It resets on the 1st.');
+    $messages = [['role' => 'user', 'content' => $userMsg]];
+    $text = '';
+    for ($i = 0; $i < 4; $i++) {
+        $ch = ai_handle(ai_payload($system, $messages, $maxTokens, $tools));
+        $raw = curl_exec($ch);
+        [$data, $err] = ai_decode($raw, (int) curl_getinfo($ch, CURLINFO_HTTP_CODE), curl_error($ch));
+        curl_close($ch);
+        if ($err) {
+            @file_put_contents(cfg()['_dir'] . '/last-ai-error.txt', now() . " [$kind] $err\n");
+            throw new RuntimeException($err);
+        }
+        log_usage($user['id'], $kind, $data);
+        $text .= ai_text($data);
+        // A long web-search turn can pause; send it back to continue.
+        if (($data['stop_reason'] ?? '') !== 'pause_turn') break;
+        $messages[] = ['role' => 'assistant', 'content' => $data['content']];
+    }
+    if (trim($text) === '') {
+        $types = implode(',', array_map(fn($b) => $b['type'] ?? '?', $data['content'] ?? []));
+        @file_put_contents(cfg()['_dir'] . '/last-ai-error.txt', now() . " [$kind] empty reply; stop_reason=" . ($data['stop_reason'] ?? '?') . "; blocks=$types; out_tokens=" . ($data['usage']['output_tokens'] ?? '?') . "\n");
+    }
+    return $text;
+}
+
+function tag_of(string $text, string $tag): string
+{
+    return preg_match('~<' . $tag . '>(.*?)</' . $tag . '>~s', $text, $m) ? trim($m[1]) : '';
+}
+
 function extract_json(string $text, string $open, string $close)
 {
     $a = strpos($text, $open);
@@ -50,130 +123,262 @@ function extract_json(string $text, string $open, string $close)
     return json_decode(substr($text, $a, $b - $a + 1), true);
 }
 
-function pending_count(): int
+function candidate_block(array $user): string
 {
-    return (int) db()->query('SELECT COUNT(*) FROM jobs WHERE ai_done = 0')->fetchColumn();
+    $p = $user['profile'];
+    return "CANDIDATE RESUME\n" . cut($user['resume_text'] ?: ($p['summary'] ?? ''), 9000);
 }
 
-/** Scores one batch of unscored posts. Returns ['scored' => n, 'remaining' => n]. */
-function score_batch(int $limit = 8): array
+// ---------- Scoring ----------
+function pending_count(?string $userId = null): int
 {
-    $pdo = db();
-    $rows = $pdo->query('SELECT * FROM jobs WHERE ai_done = 0 ORDER BY captured_at ASC LIMIT ' . $limit)->fetchAll();
-    if (!$rows) return ['scored' => 0, 'remaining' => 0];
-    $p = profile();
+    if ($userId === null) return (int) db()->query('SELECT COUNT(*) FROM jobs2 WHERE ai_done IN (0, 2)')->fetchColumn();
+    $st = db()->prepare('SELECT COUNT(*) FROM jobs2 WHERE user_id = ? AND ai_done IN (0, 2)');
+    $st->execute([$userId]);
+    return (int) $st->fetchColumn();
+}
 
-    $system = "You screen LinkedIn posts for one job seeker. Read every post completely, including the full job description, "
-        . "then return facts about it. Be literal: report only what the post says, use null or \"unknown\" when it does not say.\n\n"
-        . "The candidate's target titles (title_match = \"exact\"):\n- " . implode("\n- ", $p['titles_exact']) . "\n"
-        . "Related titles (title_match = \"related\"):\n- " . implode("\n- ", $p['titles_related']) . "\n"
-        . "Anything else (engineering, sales, marketing, design, HR, project manager in non-tech, internships, etc.) is \"unrelated\".\n"
-        . "Candidate's domains: " . $p['domains'] . "\n\n"
-        . "Return ONLY a JSON array, one object per post, with these keys:\n"
-        . "id (string, copied exactly), is_job (true only if the post advertises an open position someone can apply to; "
-        . "false for job seekers, new-job announcements, advice, course ads),\n"
-        . "role (the job title; if several roles are listed pick the one closest to the candidate's titles), company (string or null),\n"
-        . "title_match (\"exact\" | \"related\" | \"unrelated\"),\n"
-        . "exp_min, exp_max (numbers in years or null; \"5+ years\" -> 5 and null; \"3-6 yrs\" -> 3 and 6; not stated -> null and null),\n"
+function score_system(array $user): string
+{
+    $p = $user['prefs'];
+    $pref = implode(', ', $p['locations_preferred']) ?: 'none given';
+    $ok = implode(', ', $p['locations_ok']) ?: 'none given';
+    return "You screen job posts for one job seeker and judge how well each job fits what this person can actually do. "
+        . "Read every post completely. Report only what the post says; use null or \"unknown\" when it does not say.\n\n"
+        . candidate_block($user) . "\n\n"
+        . "LOCATIONS\nPreferred: $pref\nAlso acceptable: $ok\nCandidate's country: {$p['country']}\n\n"
+        . "Return ONLY a JSON array with one object per post. Every object must contain ALL of these keys, in this order: "
+        . "n, is_job, role, company, exp_min, exp_max, location_text, location_class, work_mode, working_days, apply_methods, apply_email, apply_link, "
+        . "jd_detail, match_score, strengths, gaps, summary.\n\nWhat each key means:\n"
+        . "n (the post number), is_job (true only if the post advertises an open position someone can apply to; false for job seekers, "
+        . "new-job announcements, advice, lists of companies, course ads),\n"
+        . "role (job title; if several roles are listed pick the one this candidate fits best), company (string or null),\n"
+        . "exp_min, exp_max (years as numbers or null; \"5+ years\" -> 5 and null; \"3-6 yrs\" -> 3 and 6; not stated -> null and null),\n"
         . "location_text (as written, or null),\n"
-        . "location_class (\"gurugram\" for Gurugram/Gurgaon; \"delhi_noida\" for Delhi, New Delhi, Noida, Greater Noida or a bare \"Delhi NCR\"; "
-        . "\"remote\" for fully remote / work from home; \"other\" for any other city or country, including hybrid there; \"unknown\" if not stated. "
-        . "If several locations are listed, choose the best one for the candidate in this order: gurugram, remote, delhi_noida, other),\n"
-        . "work_mode (\"office\" | \"hybrid\" | \"remote\" | \"unknown\"),\n"
-        . "working_days (\"5\" | \"6\" | \"unknown\"; \"6\" also for Mon-Sat or alternate Saturdays working),\n"
-        . "apply_methods (array containing any of \"email\", \"dm\", \"link\": email = send CV to an email address; "
-        . "dm = message / DM / comment on the post; link = a URL, careers page, form or LinkedIn job link),\n"
-        . "apply_email (string or null), apply_link (string or null), domain_match (true if the role is in the candidate's domains),\n"
-        . "summary (one sentence, max 25 words).";
+        . "location_class: \"preferred\" if the job is in a preferred location (treat common alternate names as the same city, e.g. Gurgaon = Gurugram); "
+        . "\"acceptable\" if in an also-acceptable location; \"remote\" only if fully remote and open to people in the candidate's country; "
+        . "\"other\" for a different named city or country, including hybrid there or remote limited to another country; "
+        . "\"unknown\" if no city is stated (a bare country or \"PAN India\" is unknown). With several locations choose the best for the candidate: preferred, remote, acceptable, other.\n"
+        . "work_mode (\"office\" | \"hybrid\" | \"remote\" | \"unknown\"), working_days (\"5\" | \"6\" | \"unknown\"; \"6\" also for Mon-Sat or alternate Saturdays working),\n"
+        . "apply_methods (array with any of \"email\", \"dm\", \"link\": email = send CV to an address; dm = message, DM or comment; link = URL, careers page, form or job link),\n"
+        . "apply_email (string or null), apply_link (string or null),\n"
+        . "jd_detail (\"full\" if the post describes responsibilities or requirements; \"thin\" if it is little more than a title),\n"
+        . "match_score (0-100): how well the resume matches what THIS job asks for in responsibilities, skills, domain and seniority. Judge ability, not job titles: "
+        . "a differently named role can score high if the work is what the candidate has done. 80+ = the resume shows direct evidence for most requirements; "
+        . "50-79 = solid overlap with real gaps; under 50 = a different function or most requirements unmet. For a thin post, score on what is stated.\n"
+        . "strengths (up to 3 short phrases: resume evidence that fits this job), gaps (up to 3 short phrases: what the job asks that the resume lacks),\n"
+        . "summary (one sentence, max 25 words, about the job itself: what the role does and for whom. Do not mention the candidate in it).\n"
+        . "In strengths and gaps write \"the candidate\" or no subject at all; never he or she.";
+}
 
-    $user = "Posts:\n";
-    foreach ($rows as $row) {
-        $user .= "\n<post id=\"" . $row['post_id'] . "\">\n"
-            . 'Posted by: ' . $row['author'] . ' — ' . cut($row['headline'], 200) . "\n"
+function score_user_msg(array $rows): string
+{
+    $msg = "Posts:\n";
+    foreach ($rows as $i => $row) {
+        $msg .= "\n<post n=\"" . ($i + 1) . "\">\n"
+            . 'Source: ' . $row['source'] . ' · Posted by: ' . $row['author'] . "\n"
             . 'Emails found: ' . implode(', ', arr($row['emails'])) . "\n"
-            . 'Links found: ' . implode(', ', array_merge(arr($row['job_links']), arr($row['links']))) . "\n"
-            . "Text:\n" . cut($row['post_text'], 6000) . "\n"
+            . 'Links found: ' . implode(', ', array_filter(array_merge([$row['source'] !== 'feed' && $row['source'] !== 'search' ? (string) $row['url'] : ''], arr($row['job_links']), arr($row['links'])))) . "\n"
+            . "Text:\n" . cut($row['post_text'], 7000) . "\n"
             . ($row['card_text'] ? "Attached card:\n" . cut($row['card_text'], 600) . "\n" : '')
             . "</post>\n";
     }
-
-    $byId = [];
-    $error = null;
-    try {
-        $out = extract_json(claude($system, $user), '[', ']');
-        foreach (is_array($out) ? $out : [] as $o) if (is_array($o) && isset($o['id'])) $byId[(string) $o['id']] = $o;
-    } catch (Throwable $e) {
-        $error = $e->getMessage();
-    }
-    if ($error !== null) {
-        // The AI call itself failed (key, model, network): leave the posts untouched so they are retried.
-        @file_put_contents(cfg()['_dir'] . '/last-ai-error.txt', now() . ' ' . $error . "\n");
-        return ['scored' => 0, 'remaining' => pending_count(), 'error' => $error];
-    }
-
-    $upd = $pdo->prepare('UPDATE jobs SET ai_done = 1, is_job = ?, role = ?, company = ?, title_match = ?, exp_min = ?, exp_max = ?,
-        location_text = ?, location_class = ?, work_mode = ?, working_days = ?, apply_methods = ?, apply_email = ?, apply_link = ?,
-        domain_match = ?, summary = ?, tag = ?, reasons = ?, updated_at = ? WHERE post_id = ?');
-    $fail = $pdo->prepare('UPDATE jobs SET ai_tries = ai_tries + 1, ai_done = CASE WHEN ai_tries >= 2 THEN -1 ELSE 0 END WHERE post_id = ?');
-    $scored = 0;
-    foreach ($rows as $row) {
-        $o = $byId[$row['post_id']] ?? null;
-        if (!$o) {
-            $fail->execute([$row['post_id']]);
-            continue;
-        }
-        $emails = arr($row['emails']);
-        $links = array_merge(arr($row['job_links']), arr($row['links']));
-        $methods = array_values(array_intersect(['email', 'dm', 'link'], is_array($o['apply_methods'] ?? null) ? $o['apply_methods'] : []));
-        $applyEmail = is_string($o['apply_email'] ?? null) && filter_var($o['apply_email'], FILTER_VALIDATE_EMAIL) ? $o['apply_email'] : ($emails[0] ?? null);
-        $applyLink = is_string($o['apply_link'] ?? null) && preg_match('~^https?://~i', $o['apply_link']) ? $o['apply_link'] : ($links[0] ?? null);
-        if ($applyEmail && !in_array('email', $methods, true)) $methods[] = 'email';
-        if (in_array('email', $methods, true) && !$applyEmail) $methods = array_values(array_diff($methods, ['email']));
-        if (in_array('link', $methods, true) && !$applyLink) $methods = array_values(array_diff($methods, ['link']));
-        [$tag, $reasons] = tag_job($o, $p);
-        $num = fn($v) => is_numeric($v) ? (float) $v : null;
-        $upd->execute([
-            empty($o['is_job']) ? 0 : 1, cut((string) ($o['role'] ?? ''), 250), cut((string) ($o['company'] ?? ''), 250),
-            cut((string) ($o['title_match'] ?? ''), 20), $num($o['exp_min'] ?? null), $num($o['exp_max'] ?? null),
-            cut((string) ($o['location_text'] ?? ''), 250), cut((string) ($o['location_class'] ?? 'unknown'), 20),
-            cut((string) ($o['work_mode'] ?? 'unknown'), 20), cut((string) ($o['working_days'] ?? 'unknown'), 10),
-            json_encode($methods), $applyEmail, $applyLink, empty($o['domain_match']) ? 0 : 1,
-            cut((string) ($o['summary'] ?? ''), 500), $tag, json_encode($reasons, JSON_UNESCAPED_UNICODE), now(), $row['post_id'],
-        ]);
-        $scored++;
-    }
-    return ['scored' => $scored, 'remaining' => pending_count(), 'error' => $error];
+    return $msg;
 }
 
-/** Writes an application email or LinkedIn DM for one job. */
-function draft_message(array $job, string $type): array
+function save_score(array $row, array $o, array $prefs): void
 {
-    $p = profile();
-    $system = "You write short job-application messages for {$p['name']}. Plain, specific, human. No flattery, no buzzwords, "
-        . "no \"I hope this finds you well\", no exclamation marks. Use only facts from the candidate profile; never invent experience. "
-        . "Mention the one or two achievements most relevant to this role.\n\nCandidate profile:\n{$p['summary']}\n"
-        . "Phone: {$p['phone']} · LinkedIn: {$p['linkedin']}";
-    $post = "Job post by {$job['author']} ({$job['headline']}):\n" . cut($job['post_text'], 5000)
-        . "\n\nRole: {$job['role']}\nCompany: {$job['company']}";
+    $emails = arr($row['emails']);
+    $links = array_merge(arr($row['job_links']), arr($row['links']));
+    if (in_array($row['source'], ['web', 'careers'], true) && $row['url']) array_unshift($links, (string) $row['url']);
+    $methods = array_values(array_intersect(['email', 'dm', 'link'], is_array($o['apply_methods'] ?? null) ? $o['apply_methods'] : []));
+    $applyEmail = is_string($o['apply_email'] ?? null) && filter_var($o['apply_email'], FILTER_VALIDATE_EMAIL) ? $o['apply_email'] : ($emails[0] ?? null);
+    $applyLink = is_string($o['apply_link'] ?? null) && preg_match('~^https?://~i', $o['apply_link']) ? $o['apply_link'] : ($links[0] ?? null);
+    if ($applyEmail && !in_array('email', $methods, true)) $methods[] = 'email';
+    if (in_array('email', $methods, true) && !$applyEmail) $methods = array_values(array_diff($methods, ['email']));
+    if (in_array($row['source'], ['web', 'careers'], true) && $applyLink && !in_array('link', $methods, true)) $methods[] = 'link';
+    if (in_array('link', $methods, true) && !$applyLink) $methods = array_values(array_diff($methods, ['link']));
+    // A reply that leaves is_job out still describes a job unless it says otherwise.
+    if (!array_key_exists('is_job', $o)) $o['is_job'] = trim((string) ($o['role'] ?? '')) !== '' && stripos((string) $o['role'], 'not a job') === false;
+    [$tag, $reasons] = tag_job($o, $prefs);
+    $num = fn($v) => is_numeric($v) ? (float) $v : null;
+    $list = fn($v) => json_encode(array_slice(array_map(fn($s) => cut((string) $s, 160), array_filter((array) $v, 'is_string')), 0, 3), JSON_UNESCAPED_UNICODE);
+    db()->prepare('UPDATE jobs2 SET ai_done = 1, is_job = ?, role = ?, company = ?, exp_min = ?, exp_max = ?, location_text = ?, location_class = ?,
+        work_mode = ?, working_days = ?, apply_methods = ?, apply_email = ?, apply_link = ?, match_score = ?, strengths = ?, gaps = ?, jd_detail = ?,
+        summary = ?, tag = ?, reasons = ?, updated_at = ? WHERE id = ?')->execute([
+        empty($o['is_job']) ? 0 : 1, cut((string) ($o['role'] ?? ''), 250), cut((string) ($o['company'] ?? ''), 250),
+        $num($o['exp_min'] ?? null), $num($o['exp_max'] ?? null), cut((string) ($o['location_text'] ?? ''), 250),
+        cut((string) ($o['location_class'] ?? 'unknown'), 20), cut((string) ($o['work_mode'] ?? 'unknown'), 20), cut((string) ($o['working_days'] ?? 'unknown'), 10),
+        json_encode($methods), $applyEmail, $applyLink, is_numeric($o['match_score'] ?? null) ? max(0, min(100, (int) $o['match_score'])) : null,
+        $list($o['strengths'] ?? []), $list($o['gaps'] ?? []), ($o['jd_detail'] ?? 'full') === 'thin' ? 'thin' : 'full',
+        cut((string) ($o['summary'] ?? ''), 500), $tag, json_encode($reasons, JSON_UNESCAPED_UNICODE), now(), $row['id'],
+    ]);
+}
+
+/**
+ * Scores waiting posts: claims up to $max, sends them in batches of 5 in parallel, saves the results.
+ * $userId limits it to one user. Returns ['scored' => n, 'remaining' => n, 'error' => ?string].
+ */
+function score_pending(?string $userId = null, int $max = 15): array
+{
+    $pdo = db();
+    // Release posts a crashed run left claimed.
+    $pdo->prepare('UPDATE jobs2 SET ai_done = 0 WHERE ai_done = 2 AND claimed_at < ?')->execute([gmdate('Y-m-d H:i:s', time() - 600)]);
+    $st = $userId === null
+        ? $pdo->query('SELECT * FROM jobs2 WHERE ai_done = 0 ORDER BY captured_at ASC LIMIT ' . ($max * 4))
+        : $pdo->prepare('SELECT * FROM jobs2 WHERE user_id = ? AND ai_done = 0 ORDER BY captured_at ASC LIMIT ' . $max);
+    if ($userId !== null) $st->execute([$userId]);
+    $claim = $pdo->prepare('UPDATE jobs2 SET ai_done = 2, claimed_at = ? WHERE id = ? AND ai_done = 0');
+    $users = [];
+    $byUser = [];
+    $n = 0;
+    foreach ($st->fetchAll() as $row) {
+        if ($n >= $max) break;
+        $uidKey = $row['user_id'];
+        if (!array_key_exists($uidKey, $users)) {
+            $u = user_by('id', $uidKey);
+            $users[$uidKey] = ($u && $u['status'] === 'active' && !over_cap($u)) ? $u : null;
+        }
+        if (!$users[$uidKey]) continue;
+        $claim->execute([now(), $row['id']]);
+        if ($claim->rowCount() !== 1) continue; // another run took it
+        $byUser[$uidKey][] = $row;
+        $n++;
+    }
+    if (!$n) return ['scored' => 0, 'remaining' => pending_count($userId), 'error' => null];
+
+    $batches = [];
+    foreach ($byUser as $uidKey => $rows) foreach (array_chunk($rows, 5) as $chunk) $batches[] = [$users[$uidKey], $chunk];
+    $mh = curl_multi_init();
+    $handles = [];
+    foreach ($batches as $i => [$u, $chunk]) {
+        $handles[$i] = ai_handle(ai_payload(score_system($u), score_user_msg($chunk), 9000));
+        curl_multi_add_handle($mh, $handles[$i]);
+    }
+    do {
+        $status = curl_multi_exec($mh, $running);
+        if ($running) curl_multi_select($mh, 1.0);
+    } while ($running && $status === CURLM_OK);
+
+    $release = $pdo->prepare('UPDATE jobs2 SET ai_done = 0 WHERE id = ?');
+    $miss = $pdo->prepare('UPDATE jobs2 SET ai_tries = ai_tries + 1, ai_done = CASE WHEN ai_tries >= 2 THEN -1 ELSE 0 END WHERE id = ?');
+    $scored = 0;
+    $error = null;
+    foreach ($batches as $i => [$u, $chunk]) {
+        $ch = $handles[$i];
+        [$data, $err] = ai_decode(curl_multi_getcontent($ch), (int) curl_getinfo($ch, CURLINFO_HTTP_CODE), curl_error($ch));
+        curl_multi_remove_handle($mh, $ch);
+        curl_close($ch);
+        if ($err) {
+            // The call itself failed (key, model, network): leave the posts untouched so they are retried.
+            $error = $err;
+            @file_put_contents(cfg()['_dir'] . '/last-ai-error.txt', now() . " [score] $err\n");
+            foreach ($chunk as $row) $release->execute([$row['id']]);
+            continue;
+        }
+        log_usage($u['id'], 'score', $data);
+        $out = extract_json(ai_text($data), '[', ']');
+        try { // kept for troubleshooting: the most recent raw scoring reply
+            $pdo->exec("DELETE FROM meta WHERE k = 'last_score_raw'");
+            $pdo->prepare("INSERT INTO meta (k, v) VALUES ('last_score_raw', ?)")->execute([cut(ai_text($data), 6000)]);
+        } catch (Throwable $e) {}
+        $byN = [];
+        foreach (is_array($out) ? $out : [] as $o) if (is_array($o) && isset($o['n'])) $byN[(int) $o['n']] = $o;
+        foreach ($chunk as $k => $row) {
+            if (isset($byN[$k + 1])) {
+                save_score($row, $byN[$k + 1], $u['prefs']);
+                $scored++;
+            } else {
+                $miss->execute([$row['id']]);
+            }
+        }
+    }
+    curl_multi_close($mh);
+    return ['scored' => $scored, 'remaining' => pending_count($userId), 'error' => $error];
+}
+
+// ---------- Writing ----------
+const HUMAN_RULES = "Write like a busy professional typing a quick note, not like marketing copy.\n"
+    . "- Plain words and plain verbs (is, has, built, ran, led). State facts; never announce or sell them.\n"
+    . "- Never use the pattern \"not X but Y\" or \"not just X\". Never end with a line that restates the message.\n"
+    . "- No lists of three, no em dashes or en dashes, no exclamation marks, no bold, no emojis.\n"
+    . "- Banned words: passionate, excited, thrilled, leverage, robust, seamless, delve, pivotal, crucial, showcase, proven track record, "
+    . "results-driven, dynamic, synergy, align, journey, keen, eager, valuable, innovative, cutting-edge, hope this finds you well.\n"
+    . "- No flattery of the company or the reader. No claims about what you would bring; give the fact and let it stand.\n"
+    . "- Vary sentence length. Contractions are fine.";
+
+/** Drafts must not contain em or en dashes: number ranges get a hyphen, everything else a comma. */
+function no_dashes(string $t): string
+{
+    $t = preg_replace('/(\d)\s*[—–]\s*(\d)/u', '$1-$2', $t) ?? $t;
+    return preg_replace('/\s*[—–]\s*/u', ', ', $t) ?? $t;
+}
+
+function draft_message(array $user, array $job, string $type): array
+{
+    $p = $user['profile'];
+    $name = $user['name'] ?: $user['username'];
+    $company = trim((string) $job['company']);
+    $lookup = $company !== '';
+    $system = "You write short job-application messages sent by $name, in first person.\n\n" . HUMAN_RULES . "\n\n"
+        . "Content rules:\n"
+        . "- Use only facts from the resume below. Never invent experience, numbers or titles.\n"
+        . "- Pick the ONE achievement or skill from the resume that matters most for this specific job. Leave out everything unrelated, however impressive.\n"
+        . ($lookup
+            ? "- First search the web for the company ($company): what it does and anything recent that bears on this role (a launch, product, funding, expansion). "
+                . "Use one specific fact as a short reason for writing to them, tied to the candidate's experience. If you find nothing reliable about the right company, leave the company point out. Never guess.\n"
+            : "- The company is not named, so do not make any claim about it.\n")
+        . "\n" . candidate_block($user)
+        . "\nContact: " . implode(' · ', array_filter([$p['phone'] ?? '', $p['email'] ?? '', $p['linkedin'] ?? '']));
+    $post = "JOB POST" . ($job['author'] ? " (posted by {$job['author']})" : '') . ":\n" . cut($job['post_text'], 6000)
+        . "\n\nRole: {$job['role']}\nCompany: " . ($company ?: 'not named');
     if ($type === 'dm') {
-        $user = $post . "\n\nWrite a LinkedIn message to the poster: max 70 words, greet them by first name, say which role, "
-            . "one relevant line about the candidate, offer to share the resume. Return ONLY the message text, nothing before or after it.";
+        $ask = "Write a LinkedIn message to the person who posted this: about 40 words, 55 at most. Greet them by first name, name the role, "
+            . "give the one relevant fact about the candidate" . ($lookup ? ' and the company point if you have one' : '') . ", and offer to send the resume. No sign-off block.";
     } else {
-        $user = $post . "\n\nWrite an application email: 90-130 words, greet the poster by first name if known, state the role, "
-            . "2 short paragraphs on fit, say the resume is attached, sign off with name, phone and LinkedIn. "
-            . "Subject format: \"Application – <role> – {$p['name']}\" (follow any subject format the post asks for instead). "
-            . "Return ONLY this, with nothing before or after it:\nSubject: <subject line>\n\n<email body>";
+        $ask = "Write an application email: 60 to 80 words in the body, never more than 90. Greet the poster by first name if known (otherwise \"Hi,\"). "
+            . "Say which role, give the one relevant achievement" . ($lookup ? ', add the company point if you have one' : '') . ", say the resume is attached. "
+            . "Sign off with the name, phone and LinkedIn on separate lines (the sign-off does not count toward the word limit). "
+            . "Subject: \"Application: <role> - $name\", unless the post asks for a specific subject format.";
     }
-    $raw = claude($system, $user, 2000);
-    $text = trim(preg_replace('/^```\w*\s*|\s*```$/', '', trim($raw)));
-    $subject = '';
-    if ($type !== 'dm' && preg_match('/^\s*\**Subject:\**\s*(.+)\R+/i', $text, $m)) {
-        $subject = trim($m[1], " *\t");
-        $text = trim(substr($text, strlen($m[0])));
-    }
-    if ($text === '') {
-        @file_put_contents(cfg()['_dir'] . '/last-ai-error.txt', now() . ' empty draft; raw reply: ' . cut($raw, 500) . "\n");
+    $ask .= "\n\nReturn exactly this and nothing else:\n" . ($type === 'dm' ? '' : "<subject>the subject line</subject>\n")
+        . "<draft>the message</draft>\n<company_note>" . ($lookup ? 'the company fact you used and where it came from, or \"none found\"' : 'none') . "</company_note>";
+    $tools = $lookup ? [['type' => 'web_search_20250305', 'name' => 'web_search', 'max_uses' => 2]] : null;
+    $raw = claude($user, 'draft', $system, $post . "\n\n" . $ask, 6000, $tools);
+    $body = tag_of($raw, 'draft');
+    if ($body === '') {
+        @file_put_contents(cfg()['_dir'] . '/last-ai-error.txt', now() . ' [draft] no draft tag; reply: ' . cut($raw, 400) . "\n");
         throw new RuntimeException('The AI returned an empty draft. Try again.');
     }
-    return ['subject' => $subject, 'body' => $text];
+    $body = no_dashes($body);
+    return ['subject' => tag_of($raw, 'subject'), 'body' => $body, 'company_note' => cut(tag_of($raw, 'company_note'), 600)];
+}
+
+function tailor_points(array $user, array $job): string
+{
+    $system = "You adapt resume bullet points to one job. " . HUMAN_RULES . "\n\n"
+        . "Rules: use only facts and numbers already in the resume; never add skills, tools or results that are not there. "
+        . "Reorder and reword so the experience this job asks for comes first, using the job's own terms where they truthfully apply.\n\n" . candidate_block($user);
+    $ask = "JOB:\n" . cut($job['post_text'], 6000) . "\n\nRole: {$job['role']}\n\n"
+        . "Write 4 or 5 resume bullets tailored to this job, most relevant first, each under 28 words and starting with a verb. "
+        . "Then one line starting \"Gap:\" naming the main requirement the resume does not cover, if any.\n"
+        . "Return exactly: <points>one bullet per line, each starting with \"- \"</points>";
+    $raw = claude($user, 'tailor', $system, $ask, 5000);
+    $points = tag_of($raw, 'points');
+    if ($points === '') throw new RuntimeException('The AI returned nothing. Try again.');
+    return no_dashes($points);
+}
+
+/** Builds the profile summary and suggested LinkedIn searches from a resume. */
+function build_profile(array $user): array
+{
+    $p = $user['prefs'];
+    $where = implode(', ', array_merge($p['locations_preferred'], $p['locations_ok'])) ?: $p['country'];
+    $raw = claude($user, 'profile', 'You read a resume and prepare job-search settings. Be factual and brief.',
+        candidate_block($user) . "\n\nPreferred job locations: $where\n\n"
+        . "Return exactly:\n<summary>3 sentences, first person left out, covering years of experience, main domains and the two strongest results with numbers</summary>\n"
+        . "<years>total years of professional experience as a number</years>\n"
+        . "<searches>5 LinkedIn post-search phrases, one per line, that would surface hiring posts this person fits (e.g. \"hiring product manager Gurugram\"). "
+        . "Three for their main role, two for adjacent roles their experience supports.</searches>", 4000);
+    return ['summary' => cut(tag_of($raw, 'summary'), 1200), 'years' => (float) tag_of($raw, 'years'), 'searches' => str_list(tag_of($raw, 'searches'), 6)];
 }

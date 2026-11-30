@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 // ---------- Config ----------
-// Secrets live in config.php on the server (blocked by .htaccess, never in Git).
+// Secrets live in config.php and local-secrets.php on the server (blocked by .htaccess, never in Git).
 function cfg(): array
 {
     static $c = null;
@@ -11,7 +11,6 @@ function cfg(): array
     foreach ($paths as $p) {
         if ($p !== '' && is_file($p)) {
             $c = require $p;
-            // Password and AI key entered on the one-time setup screen.
             $local = dirname($p) . '/local-secrets.php';
             if (is_file($local)) $c = array_merge($c, (array) require $local);
             $c['_dir'] = dirname($p);
@@ -20,6 +19,25 @@ function cfg(): array
     }
     http_response_code(500);
     exit('Setup incomplete: config.php is missing.');
+}
+
+function now(): string
+{
+    return gmdate('Y-m-d H:i:s');
+}
+
+function uid(): string
+{
+    return bin2hex(random_bytes(8));
+}
+
+function default_prefs(): array
+{
+    return [
+        'locations_preferred' => [], 'locations_ok' => [], 'remote_ok' => true, 'country' => 'India',
+        'exp_min' => 0, 'exp_max' => 40, 'reject_six_day' => false, 'min_match' => 50,
+        'searches' => [], 'watchlist' => [], 'feed_minutes' => 10, 'search_minutes' => 20, 'web_search' => true,
+    ];
 }
 
 // ---------- Database ----------
@@ -32,27 +50,87 @@ function db(): PDO
         PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
         PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
     ]);
-    $mysql = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql';
-    $pdo->exec('CREATE TABLE IF NOT EXISTS jobs (
-        post_id VARCHAR(190) NOT NULL PRIMARY KEY,
-        url TEXT, author VARCHAR(255), headline TEXT, author_url TEXT, posted_ago VARCHAR(40),
-        post_text TEXT, card_text TEXT, emails TEXT, phones TEXT, links TEXT, job_links TEXT,
-        source VARCHAR(20), job_score INT, captured_at DATETIME,
-        ai_done INT NOT NULL DEFAULT 0, ai_tries INT NOT NULL DEFAULT 0,
-        is_job INT, role VARCHAR(255), company VARCHAR(255), title_match VARCHAR(20),
-        exp_min FLOAT, exp_max FLOAT, location_text VARCHAR(255), location_class VARCHAR(20),
-        work_mode VARCHAR(20), working_days VARCHAR(10), apply_methods VARCHAR(100),
-        apply_email VARCHAR(255), apply_link TEXT, domain_match INT, summary TEXT,
-        tag VARCHAR(20), reasons TEXT,
-        status VARCHAR(20) NOT NULL DEFAULT \'new\', notes TEXT, applied_at DATETIME,
-        draft_subject TEXT, draft_body TEXT, dm_body TEXT, updated_at DATETIME
-    )' . ($mysql ? ' DEFAULT CHARSET=utf8mb4' : ''));
+    migrate($pdo);
     return $pdo;
 }
 
-function now(): string
+function migrate(PDO $pdo): void
 {
-    return gmdate('Y-m-d H:i:s');
+    $mysql = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql';
+    $tail = $mysql ? ' DEFAULT CHARSET=utf8mb4' : '';
+    $pdo->exec('CREATE TABLE IF NOT EXISTS meta (k VARCHAR(40) NOT NULL PRIMARY KEY, v TEXT)' . $tail);
+    $ver = (int) $pdo->query("SELECT v FROM meta WHERE k = 'schema'")->fetchColumn();
+    if ($ver >= 2) return;
+
+    $pdo->exec('CREATE TABLE IF NOT EXISTS users (
+        id VARCHAR(32) NOT NULL PRIMARY KEY, username VARCHAR(60) NOT NULL, name VARCHAR(120), password_hash VARCHAR(255),
+        is_admin INT NOT NULL DEFAULT 0, api_token VARCHAR(80), invite_code VARCHAR(80), status VARCHAR(20) NOT NULL DEFAULT \'invited\',
+        resume_text TEXT, profile TEXT, prefs TEXT, cap_usd FLOAT, risk_accepted_at DATETIME, created_at DATETIME
+    )' . $tail);
+    $pdo->exec('CREATE TABLE IF NOT EXISTS jobs2 (
+        id VARCHAR(40) NOT NULL PRIMARY KEY, user_id VARCHAR(32) NOT NULL, post_id VARCHAR(190) NOT NULL,
+        url TEXT, author VARCHAR(255), headline TEXT, author_url TEXT, posted_ago VARCHAR(40),
+        post_text TEXT, card_text TEXT, emails TEXT, phones TEXT, links TEXT, job_links TEXT,
+        source VARCHAR(20), job_score INT, captured_at DATETIME,
+        ai_done INT NOT NULL DEFAULT 0, ai_tries INT NOT NULL DEFAULT 0, claimed_at DATETIME,
+        is_job INT, role VARCHAR(255), company VARCHAR(255), exp_min FLOAT, exp_max FLOAT,
+        location_text VARCHAR(255), location_class VARCHAR(20), work_mode VARCHAR(20), working_days VARCHAR(10),
+        apply_methods VARCHAR(100), apply_email VARCHAR(255), apply_link TEXT,
+        match_score INT, strengths TEXT, gaps TEXT, jd_detail VARCHAR(10), summary TEXT, tag VARCHAR(20), reasons TEXT,
+        status VARCHAR(20) NOT NULL DEFAULT \'new\', notes TEXT, applied_at DATETIME,
+        draft_subject TEXT, draft_body TEXT, dm_body TEXT, resume_points TEXT, company_note TEXT, updated_at DATETIME
+    )' . $tail);
+    $pdo->exec('CREATE TABLE IF NOT EXISTS usage_log (
+        id VARCHAR(32) NOT NULL PRIMARY KEY, user_id VARCHAR(32) NOT NULL, at DATETIME, kind VARCHAR(20), model VARCHAR(60),
+        tokens_in INT, tokens_out INT, searches INT, cost FLOAT
+    )' . $tail);
+    foreach (['CREATE INDEX jobs2_user ON jobs2 (user_id, ai_done)', 'CREATE INDEX usage_user ON usage_log (user_id, at)',
+        'CREATE UNIQUE INDEX users_name ON users (username)'] as $sql) {
+        try { $pdo->exec($sql); } catch (Throwable $e) { /* already there */ }
+    }
+
+    // First admin: carried over from the single-user version so the old password and extension token keep working.
+    $c = cfg();
+    $admin = $pdo->query('SELECT id FROM users WHERE is_admin = 1 LIMIT 1')->fetchColumn();
+    if (!$admin) {
+        $seedFile = $c['_dir'] . '/local-seed.php';
+        $seed = is_file($seedFile) ? (array) require $seedFile : [];
+        $admin = uid();
+        $pdo->prepare('INSERT INTO users (id, username, name, password_hash, is_admin, api_token, status, resume_text, profile, prefs, risk_accepted_at, created_at)
+            VALUES (?,?,?,?,1,?,?,?,?,?,?,?)')->execute([
+            $admin, $seed['username'] ?? 'admin', $seed['name'] ?? 'Admin', (string) ($c['dashboard_password_hash'] ?? ''),
+            (string) ($c['api_token'] ?? bin2hex(random_bytes(24))), 'active', (string) ($seed['resume_text'] ?? ''),
+            json_encode($seed['profile'] ?? new stdClass(), JSON_UNESCAPED_UNICODE),
+            json_encode(array_merge(default_prefs(), $seed['prefs'] ?? []), JSON_UNESCAPED_UNICODE), now(), now(),
+        ]);
+    }
+
+    // Copy jobs from the old single-user table. The old table is left untouched as a backup.
+    $old = [];
+    try { $old = $pdo->query('SELECT * FROM jobs')->fetchAll(); } catch (Throwable $e) { /* fresh install */ }
+    if ($old) {
+        $cols = ['id', 'user_id', 'post_id', 'url', 'author', 'headline', 'author_url', 'posted_ago', 'post_text', 'card_text', 'emails', 'phones',
+            'links', 'job_links', 'source', 'job_score', 'captured_at', 'ai_done', 'ai_tries', 'is_job', 'role', 'company', 'exp_min', 'exp_max',
+            'location_text', 'location_class', 'work_mode', 'working_days', 'apply_methods', 'apply_email', 'apply_link', 'summary', 'tag',
+            'reasons', 'status', 'notes', 'applied_at', 'draft_subject', 'draft_body', 'dm_body', 'updated_at'];
+        $ins = $pdo->prepare('INSERT INTO jobs2 (' . implode(',', $cols) . ') VALUES (' . implode(',', array_fill(0, count($cols), '?')) . ')');
+        $has = $pdo->prepare('SELECT 1 FROM jobs2 WHERE id = ?');
+        $map = ['gurugram' => 'preferred', 'delhi_noida' => 'acceptable'];
+        foreach ($old as $r) {
+            $r['id'] = sha1($admin . '|' . $r['post_id']);
+            $has->execute([$r['id']]);
+            if ($has->fetchColumn()) continue;
+            $r['user_id'] = $admin;
+            $r['location_class'] = $map[$r['location_class'] ?? ''] ?? ($r['location_class'] ?? null);
+            // Re-read with the new resume-based matching, except posts the hard rules reject anyway.
+            $done = (int) $r['ai_done'];
+            $hardNo = $done === 1 && ((int) $r['is_job'] === 0 || $r['location_class'] === 'other' || $r['working_days'] === '6');
+            if (!$hardNo) { $r['ai_done'] = 0; $r['ai_tries'] = 0; }
+            $ins->execute(array_map(fn($k) => $r[$k] ?? null, $cols));
+        }
+    }
+    $pdo->exec("DELETE FROM meta WHERE k = 'schema'");
+    $pdo->exec("INSERT INTO meta (k, v) VALUES ('schema', '2')");
 }
 
 // ---------- HTTP helpers ----------
@@ -60,14 +138,19 @@ function json_out($data, int $code = 200): void
 {
     http_response_code($code);
     header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store');
     echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
     exit;
 }
 
 function body(): array
 {
-    $d = json_decode((string) file_get_contents('php://input'), true);
-    return is_array($d) ? $d : [];
+    static $d = null;
+    if ($d === null) {
+        $d = json_decode((string) file_get_contents('php://input'), true);
+        if (!is_array($d)) $d = [];
+    }
+    return $d;
 }
 
 function start_session(): void
@@ -83,31 +166,53 @@ function start_session(): void
     session_start();
 }
 
-function logged_in(): bool
+function user_by(string $col, string $val): ?array
 {
-    start_session();
-    return !empty($_SESSION['ok']);
+    if ($val === '' || !in_array($col, ['id', 'username', 'api_token', 'invite_code'], true)) return null;
+    $st = db()->prepare("SELECT * FROM users WHERE $col = ?");
+    $st->execute([$val]);
+    $u = $st->fetch();
+    if (!$u) return null;
+    $u['prefs'] = array_merge(default_prefs(), (array) json_decode((string) $u['prefs'], true));
+    $u['profile'] = (array) json_decode((string) $u['profile'], true);
+    return $u;
 }
 
-// Dashboard API calls: must be logged in, and POSTs must come from this site.
-function require_login(): void
+/** The signed-in user: dashboard session, or the extension token header. */
+function current_user(): ?array
 {
-    if (!logged_in()) json_out(['error' => 'Not logged in'], 401);
-    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-        $origin = $_SERVER['HTTP_ORIGIN'] ?? '';
-        if ($origin !== '' && parse_url($origin, PHP_URL_HOST) !== explode(':', $_SERVER['HTTP_HOST'] ?? '')[0]) {
-            json_out(['error' => 'Bad origin'], 403);
+    static $u = false;
+    if ($u !== false) return $u;
+    $u = null;
+    $token = (string) ($_SERVER['HTTP_X_API_TOKEN'] ?? '');
+    if ($token !== '') {
+        $u = user_by('api_token', $token);
+    } else {
+        start_session();
+        if (!empty($_SESSION['uid'])) {
+            $u = user_by('id', (string) $_SESSION['uid']);
+            if ($u && $_SERVER['REQUEST_METHOD'] === 'POST') {
+                $origin = $_SERVER['HTTP_ORIGIN'] ?? '';
+                if ($origin !== '' && parse_url($origin, PHP_URL_HOST) !== explode(':', $_SERVER['HTTP_HOST'] ?? '')[0]) json_out(['error' => 'Bad origin'], 403);
+            }
         }
     }
+    if ($u && $u['status'] !== 'active') $u = null;
+    return $u;
 }
 
-// Dashboard login, or the extension token (used for maintenance checks).
-function require_login_or_token(): void
+function require_user(): array
 {
-    $token = (string) ($_SERVER['HTTP_X_API_TOKEN'] ?? '');
-    $expected = (string) (cfg()['api_token'] ?? '');
-    if ($token !== '' && $expected !== '' && hash_equals($expected, $token)) return;
-    require_login();
+    $u = current_user();
+    if (!$u) json_out(['error' => 'Not logged in'], 401);
+    return $u;
+}
+
+function require_admin(): array
+{
+    $u = require_user();
+    if (empty($u['is_admin'])) json_out(['error' => 'Admins only'], 403);
+    return $u;
 }
 
 function arr($v): array
@@ -119,4 +224,16 @@ function arr($v): array
 function cut(?string $s, int $n): string
 {
     return mb_substr((string) $s, 0, $n);
+}
+
+function str_list($v, int $max = 12, int $len = 80): array
+{
+    if (is_string($v)) $v = preg_split('/[\r\n,]+/', $v);
+    $out = [];
+    foreach ((array) $v as $x) {
+        if (!is_string($x)) continue;
+        $x = trim($x);
+        if ($x !== '') $out[] = cut($x, $len);
+    }
+    return array_slice(array_values(array_unique($out)), 0, $max);
 }

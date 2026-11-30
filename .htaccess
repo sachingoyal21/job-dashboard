@@ -2,5 +2,5 @@ Options -Indexes
 <IfModule mod_rewrite.c>
 RewriteEngine On
 RewriteRule ^(lib|cron)/ - [F,L]
-RewriteRule (^|/)(config\.php|local-secrets\.php|last-ai-error\.txt|README\.md|\.git) - [F,L]
+RewriteRule (^|/)(config\.php|local-secrets\.php|local-seed\.php|last-ai-error\.txt|README\.md|\.git) - [F,L]
 </IfModule>
