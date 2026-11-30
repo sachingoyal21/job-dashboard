@@ -41,6 +41,8 @@ foreach ($jobs as $j) {
         $same->execute([$user['id'], $fp, $id]);
         if ($twin = $same->fetch()) {
             $dupes++;
+            // A post first saved without its link gets the link once the extension can read it.
+            if ($url($j['url'] ?? '') !== '') $pdo->prepare("UPDATE jobs2 SET url = ? WHERE id = ? AND (url IS NULL OR url = '')")->execute([$url($j['url']), $twin['id']]);
             if (mb_strlen($text) > mb_strlen((string) $twin['post_text']) + 40) {
                 $upd->execute([$text, $lists['emails'], $lists['phones'], $lists['links'], $lists['jobLinks'], now(), $twin['id']]);
                 $updated++;
