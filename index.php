@@ -35,7 +35,7 @@ $name = $me ? ($me['name'] ?: $me['username']) : '';
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <title>Job dashboard</title>
-<link rel="stylesheet" href="assets/app.css?v=8">
+<link rel="stylesheet" href="assets/app.css?v=9">
 </head>
 <?php if (!$me): ?>
 <body class="auth">
@@ -132,7 +132,7 @@ $name = $me ? ($me['name'] ?: $me['username']) : '';
   </div>
 </dialog>
 <div id="toast" role="status"></div>
-<script src="assets/app.js?v=13"></script>
+<script src="assets/app.js?v=14"></script>
 </body>
 <?php endif; ?>
 </html>

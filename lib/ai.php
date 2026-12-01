@@ -357,6 +357,41 @@ function company_facts(array $user, string $company, string $role): string
     return $note;
 }
 
+/**
+ * The outreach playbook the draft writer follows. It mirrors the user's written playbook:
+ * read the job, pick the proof, write the message, with fixed fallbacks when something is missing.
+ */
+const PLAYBOOK = "PLAYBOOK. Follow it exactly.\n\n"
+    . "STEP 1, READ THE JOB. Work out: the exact role title (and job ID if shown); who is hiring (recruiter, hiring manager or founder); "
+    . "the TOP TWO requirements, ranked by what the job would fail without, not by what the candidate matches best; the job's own words for each; "
+    . "and the problem behind the role.\n\n"
+    . "STEP 2, PICK THE PROOF. For each of the two requirements choose the ONE resume fact that answers it most directly. Prefer the most recent role when two fit equally. "
+    . "Keep the number that comes with the fact, exactly as the resume gives it. If no resume fact answers a requirement, do not stretch one: "
+    . "when it is the main requirement, say so plainly and name the closest real experience (\"I haven't worked in X, but I ...\"); otherwise skip it and answer the next requirement.\n\n"
+    . "STEP 3, WRITE. The reader must know from the subject and first two lines which role this is and why the sender is worth a reply.\n"
+    . "- Opener: name the role and where it was seen, then who the sender is in one clause (title, years, current company). No greeting filler.\n"
+    . "- Proof 1: the top requirement in the job's words, then the resume fact with its number.\n"
+    . "- Proof 2: the second requirement, the second fact. Shorter than proof 1.\n"
+    . "- Company line: optional, one sentence, only from the COMPANY FACTS given and only if it ties to the candidate's experience. With no such fact, leave it out.\n"
+    . "- Ask: exactly one question, the last line before the name. Default \"Is the role still open?\". If the candidate's years fall outside the stated range, or the main requirement is a gap, "
+    . "use \"Would my profile be worth a look for this role?\". If the reader is clearly not the recruiter, ask whether they are the right person or who is.\n"
+    . "- Recruiters screen on title, years and location, so give those plainly. Hiring managers and founders care about the problem, so lead with the closest result.\n"
+    . "- One idea per paragraph, a blank line between paragraphs, no bullets.\n"
+    . "- Numbers as digits (57K+, INR 100 Cr, 5+ years).\n\n"
+    . "NEVER WRITE: \"I hope this finds you well\", \"I am writing to express my interest\", \"I came across\", \"I was impressed\", \"I believe I would be a great fit\", "
+    . "\"I would love the opportunity\", \"for your kind perusal\", \"looking forward to hearing from you\", \"Dear Sir/Madam\", \"Respected\", \"kindly\", "
+    . "\"extensive experience\", \"spearheaded\", \"esteemed\". Do not start two sentences in a row with \"I\". "
+    . "Nothing may appear in the message that is not in the resume, the job post or the COMPANY FACTS. "
+    . "Test before returning: if the message would still make sense sent to a different company for a different role, it is too generic; rewrite it.";
+
+/** Words in the body of a draft, leaving out the sign-off block. */
+function body_words(string $draft): int
+{
+    $parts = preg_split('/\n\s*\n/', trim($draft)) ?: [];
+    if (count($parts) > 1 && str_word_count((string) end($parts)) <= 12 && !str_contains((string) end($parts), '?')) array_pop($parts);
+    return count(preg_split('/\s+/', trim(implode(' ', $parts)), -1, PREG_SPLIT_NO_EMPTY) ?: []);
+}
+
 function draft_message(array $user, array $job, string $type): array
 {
     $p = $user['profile'];
@@ -365,35 +400,55 @@ function draft_message(array $user, array $job, string $type): array
     $facts = '';
     try { $facts = $company !== '' ? company_facts($user, $company, (string) $job['role']) : ''; } catch (CapReached $e) { throw $e; } catch (Throwable $e) { $facts = ''; }
     $known = $facts !== '' && stripos($facts, 'none') !== 0;
-    $system = "You write short job-application messages sent by $name, in first person.\n\n" . HUMAN_RULES . "\n\n"
-        . "Content rules:\n"
-        . "- Use only facts from the resume below. Never invent experience, numbers or titles.\n"
-        . "- Pick the ONE achievement or skill from the resume that matters most for this specific job. Leave out everything unrelated, however impressive.\n"
+    $where = ['feed' => 'in a LinkedIn post', 'search' => 'in a LinkedIn post', 'naukri' => 'on Naukri', 'careers' => "on the company's careers page",
+        'target' => "on the company's careers page", 'web' => 'online'][$job['source'] ?? 'feed'] ?? 'online';
+    $poster = in_array($job['source'] ?? '', ['feed', 'search'], true) ? trim((string) $job['author']) : '';
+    $system = "You write short job-application messages sent by $name, in first person.\n\n" . HUMAN_RULES . "\n\n" . PLAYBOOK . "\n\n"
         . ($known
-            ? "- COMPANY FACTS (from a web lookup): $facts\n  Use at most one of these as a short reason for writing to them, and only if it connects to the candidate's experience. Add nothing about the company beyond these facts.\n"
-            : "- Nothing reliable is known about the company, so make no claim about it.\n")
+            ? "COMPANY FACTS (from a web lookup, the only things you may say about the company): $facts\n"
+            : "COMPANY FACTS: none. Make no claim about the company and leave the company line out.\n")
         . "\n" . candidate_block($user)
-        . "\nContact: " . implode(' · ', array_filter([$p['phone'] ?? '', $p['email'] ?? '', $p['linkedin'] ?? '']));
-    $post = "JOB POST" . ($job['author'] ? " (posted by {$job['author']})" : '') . ":\n" . cut($job['post_text'], 6000)
-        . "\n\nRole: {$job['role']}\nCompany: " . ($company ?: 'not named');
+        . "\nSign-off details: $name" . (($p['phone'] ?? '') ? ' · ' . $p['phone'] : '') . (($p['linkedin'] ?? '') ? ' · ' . $p['linkedin'] : '');
+    $post = "JOB POST:\n" . cut($job['post_text'], 7000)
+        . "\n\nRole: {$job['role']}\nCompany: " . ($company ?: 'not named') . "\nWhere the candidate saw it: $where"
+        . "\nPerson to address: " . ($poster !== '' ? "$poster (use the first name only)" : 'not known, so greet with "Hi,"')
+        . "\nExperience the job asks for: " . (($job['exp_min'] ?? null) !== null || ($job['exp_max'] ?? null) !== null ? trim(($job['exp_min'] ?? '?') . ' to ' . ($job['exp_max'] ?? '?') . ' years') : 'not stated');
     if ($type === 'dm') {
-        $ask = "Write a LinkedIn message to the person who posted this: about 40 words, 55 at most. Greet them by first name, name the role, "
-            . "give the one relevant fact about the candidate" . ($known ? ' and the company point if it fits' : '') . ", and offer to send the resume. No sign-off block.";
+        $ask = "Write a LINKEDIN MESSAGE: 200 to 400 characters, never more than 420. Structure: the role named exactly in the first eight words; ONE proof line "
+            . "(the strongest fact for the top requirement, with its number); years and city in a few words if they fit; one question; then offer to send the resume. "
+            . "No company line unless it fits in under ten words. No sign-off block, no subject.";
     } else {
-        $ask = "Write an application email: 60 to 80 words in the body, never more than 90. Greet the poster by first name if known (otherwise \"Hi,\"). "
-            . "Say which role, give the one relevant achievement" . ($known ? ', add the company point if it fits' : '') . ", say the resume is attached. "
-            . "Sign off with the name, phone and LinkedIn on separate lines (the sign-off does not count toward the word limit). "
-            . "Subject: \"Application: <role> - $name\", unless the post asks for a specific subject format.";
+        $ask = "Write an APPLICATION EMAIL. Body 60 to 90 words, never more than 95 (the sign-off does not count). Paragraphs in this order: opener; proof 1; proof 2; "
+            . "optional company line; then \"Resume attached.\" followed by the one question. Sign off with the name, then phone, then LinkedIn, each on its own line.\n"
+            . "Subject: 4 to 9 words in the form \"<exact role>" . "<, job ID if the post shows one>: <the single fact most relevant to this job>\", for example "
+            . "\"Product Manager, Payments: built a B2B wealth platform\". Never \"Application for\" or \"Job application\". If the post demands a subject format, use that instead.";
     }
-    $ask .= "\n\nReturn exactly this and nothing else:\n" . ($type === 'dm' ? '' : "<subject>the subject line</subject>\n")
-        . "<draft>the message</draft>\n<company_note>" . ($known ? 'the company fact you used with its source, or \"not used\"' : 'none') . "</company_note>";
+    $ask .= "\n\nReturn exactly this and nothing else:\n"
+        . "<plan>requirement 1 in the job's words => the resume fact used | requirement 2 => the resume fact used (or \"gap, said so\") | ask chosen</plan>\n"
+        . ($type === 'dm' ? '' : "<subject>the subject line</subject>\n")
+        . "<draft>the message</draft>\n<company_note>" . ($known ? 'the company fact you used with its source, or "not used"' : 'none') . "</company_note>";
     $raw = claude($user, 'draft', $system, $post . "\n\n" . $ask, 6000);
     $body = tag_of($raw, 'draft');
     if ($body === '') {
         @file_put_contents(cfg()['_dir'] . '/last-ai-error.txt', now() . ' [draft] no draft tag; reply: ' . cut($raw, 400) . "\n");
         throw new RuntimeException('The AI returned an empty draft. Try again.');
     }
-    return ['subject' => tag_of($raw, 'subject'), 'body' => no_dashes($body), 'company_note' => cut(tag_of($raw, 'company_note'), 600)];
+    // Hold the length limit: one rewrite if the first attempt runs long.
+    $tooLong = $type === 'dm' ? mb_strlen($body) > 430 : body_words($body) > 98;
+    if ($tooLong) {
+        try {
+            $limit = $type === 'dm' ? 'under 400 characters' : 'a body of under 88 words (sign-off not counted)';
+            $again = claude($user, 'draft', $system, $post . "\n\n" . $ask . "\n\nYour previous draft was too long:\n<previous>$body</previous>\n"
+                . "Rewrite it to $limit. Keep the role, the proof numbers and the single question. Cut the weakest sentence first.", 6000);
+            if (tag_of($again, 'draft') !== '') $raw = $again;
+            $body = tag_of($raw, 'draft');
+        } catch (CapReached $e) { throw $e; } catch (Throwable $e) { /* keep the first draft */ }
+    }
+    $plan = trim(preg_replace('/\s+/', ' ', tag_of($raw, 'plan')) ?? '');
+    $note = trim(tag_of($raw, 'company_note'));
+    $why = ($plan !== '' ? "Answers: $plan" : '') . ($known && $note !== '' && stripos($note, 'not used') === false ? "\nCompany: $note" : '');
+    return ['subject' => no_dashes(tag_of($raw, 'subject')), 'body' => no_dashes($body), 'company_note' => cut($why, 600),
+        'words' => body_words($body), 'chars' => mb_strlen($body)];
 }
 
 /** Reads the text out of an uploaded resume: PDF (read by the AI), Word .docx, or plain text. */

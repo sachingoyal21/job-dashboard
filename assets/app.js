@@ -269,12 +269,19 @@ async function writeDraft() {
       $('dlgSubject').value = d.subject || '';
       $('dlgBody').value = d.body;
       cur.saved = { subject: d.subject || '', body: d.body };
-      $('dlgNote').textContent = d.company_note && !/^none/i.test(d.company_note) ? 'Company point used: ' + d.company_note : '';
+      $('dlgNote').textContent = draftNote(d);
       $('dlgMsg').textContent = `${d.body.trim().split(/\s+/).length} words. Check it and edit anything before sending.`;
     }
     if (type === 'dm') job.has_dm = 1; else job.has_draft = 1;
   } catch (e) { $('dlgMsg').textContent = e.message; }
   $('dlgRedo').disabled = false;
+}
+
+// What the draft answers and how long it is, shown under the text.
+function draftNote(d) {
+  const note = d.company_note && !/^none/i.test(d.company_note) ? d.company_note : '';
+  const size = d.words ? (d.subject !== undefined && d.subject !== '' ? `${d.words} words` : `${d.chars} characters`) : '';
+  return [note, size].filter(Boolean).join('\n');
 }
 
 async function openDraft(job, type) {
@@ -292,7 +299,7 @@ async function openDraft(job, type) {
       $('dlgSubject').value = d.draft_subject || '';
       $('dlgBody').value = (email ? d.draft_body : d.dm_body) || '';
       cur.saved = { subject: $('dlgSubject').value, body: $('dlgBody').value };
-      if (d.company_note && !/^none/i.test(d.company_note)) $('dlgNote').textContent = 'Company point used: ' + d.company_note;
+      $('dlgNote').textContent = draftNote(d);
     } catch (e) { $('dlgMsg').textContent = e.message; }
   }
   if (!$('dlgBody').value) writeDraft();
