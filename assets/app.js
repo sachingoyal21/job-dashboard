@@ -349,6 +349,8 @@ async function renderSettings() {
     remote: el('input', { type: 'checkbox', checked: p.remote_ok }), six: el('input', { type: 'checkbox', checked: p.reject_six_day }), web: el('input', { type: 'checkbox', checked: p.web_search }),
     expMin: el('input', { type: 'number', min: 0, max: 50, step: 0.5, value: p.exp_min }), expMax: el('input', { type: 'number', min: 0, max: 50, step: 0.5, value: p.exp_max }),
     minMatch: el('input', { type: 'number', min: 0, max: 100, value: p.min_match }),
+    bestMatch: el('input', { type: 'number', min: 0, max: 100, value: p.best_match ?? 70 }),
+    maxAgeWeb: el('input', { type: 'number', min: 0, max: 90, value: p.max_age_days_web ?? 10 }),
     searches: el('textarea', { rows: 5 }, p.searches.join('\n')), watch: el('textarea', { rows: 5, placeholder: 'Press "Suggest companies for my profile", or add lines like greenhouse:companyslug Company name' }, p.watchlist.join('\n')),
     maxAge: el('input', { type: 'number', min: 0, max: 90, value: p.max_age_days ?? 5 }),
     nkSearches: el('textarea', { rows: 5, placeholder: 'Product Manager | Gurugram' }, (p.naukri_searches || []).join('\n')),
@@ -360,7 +362,7 @@ async function renderSettings() {
     name: f.name.value, resume_text: f.resume.value,
     profile: { summary: f.summary.value, phone: f.phone.value, email: f.email.value, linkedin: f.linkedin.value },
     prefs: { locations_preferred: f.pref.value, locations_ok: f.ok.value, country: f.country.value, remote_ok: f.remote.checked, reject_six_day: f.six.checked, web_search: f.web.checked,
-      exp_min: f.expMin.value, exp_max: f.expMax.value, min_match: f.minMatch.value, searches: f.searches.value, watchlist: f.watch.value, feed_minutes: f.feedMin.value, search_minutes: f.searchMin.value,
+      exp_min: f.expMin.value, exp_max: f.expMax.value, min_match: f.minMatch.value, best_match: f.bestMatch.value, max_age_days_web: f.maxAgeWeb.value, searches: f.searches.value, watchlist: f.watch.value, feed_minutes: f.feedMin.value, search_minutes: f.searchMin.value,
       max_age_days: f.maxAge.value, naukri_searches: f.nkSearches.value, naukri_pages: f.nkPages.value, naukri_experience: f.nkExp.value }
   });
   const save = async (rescore) => {
@@ -445,14 +447,16 @@ async function renderSettings() {
       el('label', { class: 'check' }, f.remote, ' Remote jobs are fine'),
       el('label', { class: 'check' }, f.six, ' Reject 6-day work weeks'),
       el('div', { class: 'three' }, field('Reject jobs asking less than (years)', f.expMin), field('Reject jobs asking more than (years)', f.expMax), field('Minimum match %', f.minMatch)),
-      el('div', { class: 'three' }, field('Hide jobs published more than (days) ago', f.maxAge, 'Strict. Older jobs are not kept or shown, unless you already marked them. 0 turns this off.'), el('span', {}), el('span', {})),
+      el('div', { class: 'three' }, field('Hide jobs published more than (days) ago', f.maxAge, 'Strict. Older jobs are not kept or shown, unless you already marked them. 0 turns this off.'),
+        field('Same limit for company career pages (days)', f.maxAgeWeb, 'For web search, career boards and target companies, whose postings stay open longer.'),
+        field('Best fit starts at match %', f.bestMatch, 'Also needs a preferred location or remote, and a full description.')),
       el('p', { class: 'muted' }, 'Jobs in any other city are rejected. A job passes experience unless its maximum is below your lower number or its minimum is above your upper number.')),
     el('div', { class: 'panel', id: 'p-sources' }, el('h2', {}, 'Job sources'), el('p', {}, 'LinkedIn and Naukri searches, the web search and company career boards. Nothing runs by itself: each source runs when you press its button.'),
       field('LinkedIn searches', f.searches, 'One per line, up to 6. The extension scrolls your feed first, then these.'),
       el('div', { class: 'three' }, field('Feed minutes', f.feedMin), field('Search minutes (total)', f.searchMin), el('span', {})),
       field('Naukri searches', f.nkSearches, 'One per line as: job title | city. Use "remote" as the city for work-from-home jobs. The extension reads these when you press Start Naukri.'),
       el('div', { class: 'three' }, field('Naukri pages per search', f.nkPages, '20 jobs a page.'), field('Your experience for Naukri (years)', f.nkExp, 'Naukri shows jobs whose range includes this.'), el('span', {})),
-      el('label', { class: 'check' }, f.web, ' Include the AI web search when I press "Search the web"'),
+      el('label', { class: 'check' }, f.web, ' Include the AI web search when I press "Search the web". It runs on the strongest model and costs roughly $1 to $2.50 a press; the exact figure shows under Insights, AI spend.'),
       field('Company watchlist', f.watch, 'Checked for new roles in your locations when you press "Search the web". One per line: greenhouse:slug Name, lever:slug Name or ashby:slug Name.'),
       el('div', { class: 'actions' }, el('button', { onclick: suggest }, 'Suggest companies for my profile'))),
     el('div', { class: 'savebar' }, el('button', { class: 'dark', onclick: () => save(false) }, 'Save'), el('button', { onclick: () => save(true) }, 'Save and re-read open jobs'), msg),
@@ -517,16 +521,24 @@ function drawRuns() {
   set('tCheck', !!runs.targets, 'Check all companies', 'Checking…');
 }
 
+// Why openings a web search found were not kept, in a few words.
+function webDrops(g) {
+  return [[g.dup, 'already saved'], [g.old, `older than ${g.days} days`], [g.closed, 'already closed'], [g.board, 'job-board links'], [g.bad, 'no usable link'], [g.late, 'left for the next run']]
+    .filter(([n]) => n).map(([n, t]) => `${n} ${t}`).join(', ');
+}
+const WEB_RESULT = { added: 'Kept', dup: 'Already saved', old: 'Too old', closed: 'Closed', board: 'Job-board link', bad: 'No usable link', late: 'Next run' };
+
 async function searchWeb() {
   if (runs.web) return;
   await syncRuns();
   if (runs.web) { toast('A web search is already running'); return; }
-  runs.web = { step: 'web', elapsed: 0, estimate: 100 }; runsAt = Date.now(); webMine = true; drawRuns();
+  runs.web = { step: 'web', elapsed: 0, estimate: 180 }; runsAt = Date.now(); webMine = true; drawRuns();
   setTimeout(syncRuns, 1500); // pick up the server's own time estimate
   try {
     const r = await api('me.php', { action: 'find_jobs' });
     setRuns(r.runs);
-    toast(`Web search finished: ${r.web} new from the web, ${r.careers} from company pages`);
+    const g = r.log;
+    toast(`Web search finished: ${r.web} new from the web` + (g ? ` (found ${g.found}; ${webDrops(g) || 'none dropped'})` : '') + `, ${r.careers} from company pages`);
     await load().catch(() => {});
   } catch (e) {
     if (e.status === 409) { setRuns(e.data.runs); toast('A web search is already running'); }
@@ -637,7 +649,7 @@ function hbar(label, n, max, text, soft) {
   return el('div', { class: 'hb' }, el('span', {}, label), el('div', { class: 'track' }, el('i', { class: soft ? 'soft' : '', style: `width:${max ? Math.max(n ? 2 : 0, Math.round((n / max) * 100)) : 0}%` })), el('span', { class: 'val' }, text ?? String(n)));
 }
 const pct = (a, b) => (b ? Math.round((a / b) * 100) + '%' : '–');
-const KINDS = { score: 'Matching jobs', draft: 'Writing drafts', lookup: 'Company lookups', websearch: 'Web and company search', watchlist: 'Company suggestions', tailor: 'Resume points', extract: 'Reading resumes', profile: 'Building profiles' };
+const KINDS = { score: 'Matching jobs', draft: 'Writing drafts', lookup: 'Company lookups', websearch: 'Target company check', jobsearch: 'Web search for openings', watchlist: 'Company suggestions', tailor: 'Resume points', extract: 'Reading resumes', profile: 'Building profiles' };
 
 async function renderInsights() {
   const root = $('v-insights');
@@ -694,13 +706,17 @@ async function renderInsights() {
     el('div', { class: 'card', style: 'margin-bottom:16px' }, el('h2', {}, 'Sources compared'), el('p', {}, 'Which source is worth your time. Fit rate is fit jobs out of real job openings.'),
       el('div', { class: 'tablebox' }, el('table', {}, el('tr', {}, ['Source', 'Collected', 'Real jobs', 'Fit', 'Fit rate', 'Applied'].map((h) => el('th', {}, h))),
         srcRows.map(([k, v]) => el('tr', {}, el('td', { class: 'name' }, SOURCES[k] || k), el('td', {}, String(v.collected)), el('td', {}, String(v.jobs)), el('td', {}, String(v.fit)), el('td', {}, pct(v.fit, v.jobs)), el('td', {}, String(v.applied))))))),
+    ...(d.last_web && d.last_web.log ? [el('div', { class: 'card', style: 'margin-bottom:16px' }, el('h2', {}, 'Last web search'),
+      el('p', {}, `${new Date(d.last_web.at * 1000).toLocaleString()} · found ${d.last_web.log.found} openings, kept ${d.last_web.log.added}` + (webDrops(d.last_web.log) ? `; ${webDrops(d.last_web.log)}` : '') + `. Plus ${d.last_web.careers} from company career boards. Model: ${d.last_web.log.model}.` + (d.last_web.log.note ? ' ' + d.last_web.log.note : '')),
+      d.last_web.log.items.length ? el('div', { class: 'tablebox' }, el('table', {}, el('tr', {}, ['Opening', 'Company', 'Posted', 'Result'].map((h) => el('th', {}, h))),
+        d.last_web.log.items.map((i) => el('tr', {}, el('td', { class: 'name' }, i.title || '(no title)'), el('td', {}, i.company), el('td', {}, i.posted), el('td', {}, WEB_RESULT[i.result] || i.result))))) : el('span', { class: 'muted' }, 'The search reported no openings.'))] : []),
     el('div', { class: 'grid2' },
       card('Why jobs are rejected', 'Counts of posts the rules turned down.', Object.entries(d.reject).sort((a, b) => b[1] - a[1]).map(([k, v]) => hbar(k, v, rejMax, String(v), k === 'Not a job opening'))),
       card('Gaps that keep coming up', 'Skills and domains your open fit jobs ask for that the AI could not find in your resume, by number of jobs.',
         gaps.length ? el('div', { class: 'chips' }, gaps.map(([w, n]) => el('span', { class: 'chip' }, `${w} · ${n}`))) : el('span', { class: 'muted' }, 'Not enough fit jobs yet.'),
         d.median_score !== null ? el('p', { class: 'muted small', style: 'margin-top:12px' }, `Median match score of your fit jobs: ${d.median_score}%.`) : null)),
     el('div', { class: 'grid2' },
-      card('Open fit jobs', `What is on your list right now. ${d.hidden_old} older than ${d.max_age_days} days are hidden.`,
+      card('Open fit jobs', `What is on your list right now. ${d.hidden_old} past the age limit (${d.max_age_days} days, ${d.max_age_days_web} for company pages) are hidden.`,
         hbar('Best fit', d.open.best_fit, Math.max(1, openFit)), hbar('Close fit', d.open.close_fit, Math.max(1, openFit)), hbar('Maybe fit', d.open.maybe_fit, Math.max(1, openFit)),
         el('p', { class: 'muted small', style: 'margin:10px 0 4px' }, 'How you would apply'),
         hbar('Apply link or form', d.apply.link, applyMax, null, true), hbar('Email', d.apply.email, applyMax, null, true), hbar('LinkedIn message', d.apply.dm, applyMax, null, true), hbar('Unclear', d.apply.unclear, applyMax, null, true)),

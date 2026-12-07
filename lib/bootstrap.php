@@ -35,9 +35,9 @@ function default_prefs(): array
 {
     return [
         'locations_preferred' => [], 'locations_ok' => [], 'remote_ok' => true, 'country' => 'India',
-        'exp_min' => 0, 'exp_max' => 40, 'reject_six_day' => false, 'min_match' => 50,
+        'exp_min' => 0, 'exp_max' => 40, 'reject_six_day' => false, 'min_match' => 50, 'best_match' => 70,
         'searches' => [], 'watchlist' => [], 'feed_minutes' => 10, 'search_minutes' => 20, 'web_search' => true,
-        'max_age_days' => 5, 'naukri_searches' => [], 'naukri_pages' => 3, 'naukri_experience' => null,
+        'max_age_days' => 5, 'max_age_days_web' => 10, 'naukri_searches' => [], 'naukri_pages' => 3, 'naukri_experience' => null,
     ];
 }
 
@@ -68,10 +68,22 @@ function published_ts(?string $posted, ?string $capturedAt): int
     return $t && $t <= $cap + 2 * 86400 ? min($cap, $t + 86399) : $cap;
 }
 
-/** True when the job was published more than the user's limit of days ago. */
-function too_old(?string $posted, ?string $capturedAt, array $prefs): bool
+/**
+ * The age limit in days for one source. Openings on a company's own pages (web search, career boards, target companies)
+ * stay open longer than a LinkedIn post or a Naukri listing, so they get their own, longer limit. 0 means no limit.
+ */
+function max_age_for(array $prefs, ?string $source = ''): float
 {
     $days = (float) ($prefs['max_age_days'] ?? 5);
+    if ($days <= 0) return 0.0;
+    if (in_array((string) $source, ['web', 'careers', 'target'], true)) return max($days, (float) ($prefs['max_age_days_web'] ?? 10));
+    return $days;
+}
+
+/** True when the job was published more than the user's limit of days ago for that source. */
+function too_old(?string $posted, ?string $capturedAt, array $prefs, ?string $source = ''): bool
+{
+    $days = max_age_for($prefs, $source);
     return $days > 0 && time() - published_ts($posted, $capturedAt) > $days * 86400;
 }
 
@@ -100,7 +112,8 @@ function migrate(PDO $pdo): void
     $tail = $mysql ? ' DEFAULT CHARSET=utf8mb4' : '';
     $pdo->exec('CREATE TABLE IF NOT EXISTS meta (k VARCHAR(40) NOT NULL PRIMARY KEY, v TEXT)' . $tail);
     $ver = (int) $pdo->query("SELECT v FROM meta WHERE k = 'schema'")->fetchColumn();
-    if ($ver >= 6) return;
+    if ($ver >= 7) return;
+    if ($ver >= 6) { migrate_v7($pdo); return; }
     if ($ver >= 5) { migrate_v6($pdo); return; }
     if ($ver >= 4) { migrate_v5($pdo); return; }
     if ($ver >= 3) { migrate_v4($pdo, $tail); return; }
@@ -250,6 +263,16 @@ function migrate_v6(PDO $pdo): void
     try { $pdo->exec('ALTER TABLE jobs2 ADD COLUMN fit_check TEXT'); } catch (Throwable $e) { /* already there */ }
     $pdo->exec("DELETE FROM meta WHERE k = 'schema'");
     $pdo->exec("INSERT INTO meta (k, v) VALUES ('schema', '6')");
+    migrate_v7($pdo);
+}
+
+/** Best fit now starts at 70% (a setting). Open jobs already scored 70 to 74 in a preferred or remote location move up, at no AI cost. */
+function migrate_v7(PDO $pdo): void
+{
+    $pdo->exec("UPDATE jobs2 SET tag = 'best_fit' WHERE tag = 'close_fit' AND match_score >= 70 AND location_class IN ('preferred', 'remote')
+        AND (jd_detail IS NULL OR jd_detail <> 'thin') AND status IN ('new', 'to_apply')");
+    $pdo->exec("DELETE FROM meta WHERE k = 'schema'");
+    $pdo->exec("INSERT INTO meta (k, v) VALUES ('schema', '7')");
 }
 
 // ---------- HTTP helpers ----------

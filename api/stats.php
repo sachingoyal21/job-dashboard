@@ -49,8 +49,8 @@ foreach ($rows as $r) {
         elseif (str_contains($reasons, 'above your')) $reject['Asks for more experience']++;
         elseif (str_contains($reasons, 'below your') && str_contains($reasons, 'minimum')) $reject['Asks for less experience']++;
         elseif (str_contains($reasons, '6-day')) $reject['6-day work week']++;
+        elseif (str_contains($reasons, '✗ different kind of role')) $reject['Different kind of role']++;
         elseif (str_contains($reasons, '✗ match')) $reject['Match below your bar']++;
-        elseif (str_contains($reasons, '✗ title')) $reject['Different kind of role']++;
         elseif (str_contains($reasons, 'looks closed')) $reject['Opening already closed']++;
         else $reject['Other']++;
     }
@@ -71,7 +71,7 @@ foreach ($rows as $r) {
     }
     if ($r['status'] !== 'new') $status[$r['status']] = ($status[$r['status']] ?? 0) + 1;
     if (!$isFit) continue;
-    $old = $r['status'] === 'new' && too_old($r['posted_ago'], $r['captured_at'], $prefs);
+    $old = $r['status'] === 'new' && too_old($r['posted_ago'], $r['captured_at'], $prefs, $r['source']);
     if ($old) { $hiddenOld++; continue; }
     if (!in_array($r['status'], ['new', 'to_apply'], true)) continue;
     // Still open and visible: the working list.
@@ -79,7 +79,7 @@ foreach ($rows as $r) {
     $m = arr($r['apply_methods']);
     $apply[in_array('email', $m, true) ? 'email' : (in_array('link', $m, true) ? 'link' : (in_array('dm', $m, true) ? 'dm' : 'unclear'))]++;
     if (trim((string) $r['company']) !== '') $companies[trim($r['company'])] = ($companies[trim($r['company'])] ?? 0) + 1;
-    $maxAge = (float) ($prefs['max_age_days'] ?? 5);
+    $maxAge = max_age_for($prefs, $r['source']);
     if ($maxAge > 0 && $r['status'] === 'new' && time() - published_ts($r['posted_ago'], $r['captured_at']) > ($maxAge - 1) * 86400) $expiring++;
     foreach (arr($r['gaps']) as $g) {
         $seen = [];
@@ -113,7 +113,7 @@ sort($scores);
 json_out([
     'funnel' => $funnel, 'by_source' => $bySource, 'days' => $days, 'reject' => array_filter($reject), 'open' => $open, 'apply' => $apply,
     'companies' => array_slice($companies, 0, 8, true), 'gaps' => array_slice($gapWords, 0, 12, true),
-    'expiring' => $expiring, 'hidden_old' => $hiddenOld, 'max_age_days' => (float) ($prefs['max_age_days'] ?? 5), 'status' => $status, 'follow_up' => $followUp,
+    'expiring' => $expiring, 'hidden_old' => $hiddenOld, 'max_age_days' => (float) ($prefs['max_age_days'] ?? 5), 'max_age_days_web' => max_age_for($prefs, 'web'), 'last_web' => runs_status($user)['last_web'], 'status' => $status, 'follow_up' => $followUp,
     'median_score' => $scores ? $scores[intdiv(count($scores), 2)] : null,
     'usage' => $usage, 'month_cost' => $month, 'cap_usd' => $user['cap_usd'] === null ? null : (float) $user['cap_usd'],
     'cost_per_fit' => $funnel['fit'] ? round($month / $funnel['fit'], 2) : null,

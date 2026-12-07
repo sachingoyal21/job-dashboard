@@ -3,7 +3,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/bootstrap.php';
 require_once __DIR__ . '/rules.php';
 
-const PRICES = ['claude-sonnet-5-5' => [2.0, 10.0], 'claude-haiku-5-5' => [0.1, 0.5], 'claude-opus-5-5' => [4.0, 20.0]];
+const PRICES = ['claude-sonnet-5-5' => [2.0, 10.0], 'claude-haiku-5-5' => [0.1, 0.5], 'claude-opus-5-5' => [4.0, 20.0], 'claude-fable-5-2' => [8.0, 40.0]];
 const SEARCH_PRICE = 0.01; // USD per web search
 
 class CapReached extends RuntimeException {}
@@ -16,6 +16,8 @@ function ai_model(): string
 /** Search-heavy and copy-out tasks run on the light model; judgement and writing stay on the main model. */
 function model_for(string $kind): string
 {
+    // The "Search the web" button runs on the strongest model: choosing searches and judging what is worth reporting decides what it finds.
+    if ($kind === 'jobsearch') return (string) (cfg()['model_search'] ?? 'claude-fable-5-2');
     return in_array($kind, ['websearch', 'lookup', 'extract', 'watchlist'], true) ? (string) (cfg()['model_light'] ?? 'claude-haiku-5-5') : ai_model();
 }
 
@@ -50,14 +52,14 @@ function log_usage(string $userId, string $kind, array $data): void
         ->execute([uid(), $userId, now(), $kind, cut($model, 60), $in, $out, $searches, $cost]);
 }
 
-function ai_handle(array $payload)
+function ai_handle(array $payload, int $timeout = 150)
 {
     $c = cfg();
     $ch = curl_init($c['ai_endpoint'] ?? 'https://api.anthropic.com/v1/messages');
     curl_setopt_array($ch, [
         CURLOPT_POST => true,
         CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_TIMEOUT => 150,
+        CURLOPT_TIMEOUT => $timeout,
         CURLOPT_HTTPHEADER => ['content-type: application/json', 'x-api-key: ' . ($c['anthropic_key'] ?? ''), 'anthropic-version: 2023-06-01'],
         CURLOPT_POSTFIELDS => json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE),
     ]);
@@ -89,6 +91,54 @@ function ai_text(array $data): string
 }
 
 /** One AI call for one user. Checks the monthly cap first and records the cost. */
+/**
+ * Several AI calls for one user at the same time, each with its own question. Returns the reply texts in the same order
+ * ('' for a call that failed). $model overrides the model for the task. Throws only when every call failed.
+ */
+function claude_many(array $user, string $kind, string $system, array $asks, int $maxTokens, ?array $tools = null, ?string $model = null, int $timeout = 200): array
+{
+    if (over_cap($user)) throw new CapReached('Your monthly AI limit is used up. It resets on the 1st.');
+    $model = $model ?: model_for($kind);
+    $convs = [];
+    foreach ($asks as $i => $ask) $convs[$i] = ['messages' => [['role' => 'user', 'content' => $ask]], 'text' => '', 'open' => true, 'err' => null];
+    for ($round = 0; $round < 4; $round++) {
+        $mh = curl_multi_init();
+        $handles = [];
+        foreach ($convs as $i => $c) {
+            if (!$c['open']) continue;
+            $handles[$i] = ai_handle(ai_payload($system, $c['messages'], $maxTokens, $tools, $model), $timeout);
+            curl_multi_add_handle($mh, $handles[$i]);
+        }
+        if (!$handles) { curl_multi_close($mh); break; }
+        do {
+            $status = curl_multi_exec($mh, $running);
+            if ($running) curl_multi_select($mh, 1.0);
+        } while ($running && $status === CURLM_OK);
+        foreach ($handles as $i => $ch) {
+            [$data, $err] = ai_decode(curl_multi_getcontent($ch), (int) curl_getinfo($ch, CURLINFO_HTTP_CODE), curl_error($ch));
+            curl_multi_remove_handle($mh, $ch);
+            curl_close($ch);
+            $convs[$i]['open'] = false;
+            if ($err) {
+                $convs[$i]['err'] = $err;
+                @file_put_contents(cfg()['_dir'] . '/last-ai-error.txt', now() . " [$kind] $err\n");
+                continue;
+            }
+            log_usage($user['id'], $kind, $data);
+            $convs[$i]['text'] .= ai_text($data);
+            // A long web-search turn can pause; send it back to continue.
+            if (($data['stop_reason'] ?? '') === 'pause_turn') {
+                $convs[$i]['messages'][] = ['role' => 'assistant', 'content' => $data['content']];
+                $convs[$i]['open'] = true;
+            }
+        }
+        curl_multi_close($mh);
+    }
+    $errs = array_values(array_filter(array_column($convs, 'err')));
+    if ($errs && count($errs) === count($convs)) throw new RuntimeException($errs[0]);
+    return array_map(fn($c) => $c['text'], $convs);
+}
+
 function claude(array $user, string $kind, string $system, $userMsg, int $maxTokens = 2000, ?array $tools = null): string
 {
     if (over_cap($user)) throw new CapReached('Your monthly AI limit is used up. It resets on the 1st.');
@@ -155,7 +205,7 @@ function score_system(array $user): string
         . "LOCATIONS\nPreferred: $pref\nAlso acceptable: $ok\nCandidate's country: {$p['country']}\n\n"
         . "Return ONLY a JSON array with one object per post. Every object must contain ALL of these keys, in this order: "
         . "n, is_job, role, company, exp_min, exp_max, location_text, location_class, work_mode, working_days, apply_methods, apply_email, apply_link, "
-        . "jd_detail, match_score, strengths, gaps, summary.\n\nWhat each key means:\n"
+        . "jd_detail, role_fit, match_score, strengths, gaps, summary.\n\nWhat each key means:\n"
         . "n (the post number), is_job (true only if the post advertises an open position someone can apply to; false for job seekers, "
         . "new-job announcements, advice, lists of companies, course ads),\n"
         . "role (job title; if several roles are listed pick the one this candidate fits best), company (string or null),\n"
@@ -169,9 +219,17 @@ function score_system(array $user): string
         . "apply_methods (array with any of \"email\", \"dm\", \"link\": email = send CV to an address; dm = message, DM or comment; link = URL, careers page, form or job link),\n"
         . "apply_email (string or null), apply_link (string or null),\n"
         . "jd_detail (\"full\" if the post describes responsibilities or requirements; \"thin\" if it is little more than a title),\n"
-        . "match_score (0-100): how well the resume matches what THIS job asks for in responsibilities, skills, domain and seniority. Judge ability, not job titles: "
-        . "a differently named role can score high if the work is what the candidate has done. 80+ = the resume shows direct evidence for most requirements; "
-        . "50-79 = solid overlap with real gaps; under 50 = a different function or most requirements unmet. For a thin post, score on what is stated.\n"
+        . "role_fit: \"same\" if this is the kind of role the candidate holds or has held; \"adjacent\" if the title or function is different "
+        . "(for example project or program manager, business analyst, product operations, customer experience, consulting or strategy manager) but the work mostly uses "
+        . "skills the resume shows and the candidate could reasonably grow into the rest; \"different\" if the core work needs skills the resume does not show "
+        . "(for example software engineering, field sales, accounting, audit, design, HR).\n"
+        . "match_score (0-100): how well the resume matches what THIS job asks for in responsibilities, skills, domain and seniority. Judge ability, not job titles. "
+        . "The candidate is open to differently titled roles when their skills transfer and they could grow into the role, so never mark a job down for its title or "
+        . "function name alone: score the work described against the evidence in the resume, and count a skill shown in another setting as evidence. "
+        . "80+ = direct evidence for most requirements; 70-79 = direct evidence for the main requirements with one or two real gaps; "
+        . "60-69 = solid overlap with several gaps, or an adjacent role where most of the work is covered by transferable skills; "
+        . "50-59 = an adjacent role the candidate could grow into, with about half the requirements evidenced; "
+        . "under 50 = role_fit is \"different\", or most requirements are unmet. For a thin post, score on what is stated.\n"
         . "strengths (up to 3 short phrases: resume evidence that fits this job), gaps (up to 3 short phrases: what the job asks that the resume lacks),\n"
         . "summary (one sentence, max 25 words, about the job itself: what the role does and for whom. Do not mention the candidate in it).\n"
         . "In strengths and gaps write \"the candidate\" or no subject at all; never he or she.\n"
@@ -306,8 +364,11 @@ function score_pending(?string $userId = null, int $max = 15): array
         $byN = [];
         foreach (is_array($out) ? $out : [] as $o) if (is_array($o) && isset($o['n'])) $byN[(int) $o['n']] = $o;
         foreach ($chunk as $k => $row) {
-            if (isset($byN[$k + 1])) {
-                save_score($row, $byN[$k + 1], $u['prefs']);
+            $o = $byN[$k + 1] ?? null;
+            // A reply that describes a job but leaves its score out is retried, not saved as a 0% match.
+            $noScore = $o !== null && ($o['is_job'] ?? true) && !is_numeric($o['match_score'] ?? null);
+            if ($o !== null && !$noScore) {
+                save_score($row, $o, $u['prefs']);
                 $scored++;
             } else {
                 $miss->execute([$row['id']]);

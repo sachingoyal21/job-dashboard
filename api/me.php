@@ -44,7 +44,7 @@ if ($action === 'accept_risk') {
 } elseif (in_array($action, ['build_profile', 'find_jobs', 'extract_resume', 'retarget', 'suggest_watchlist', 'check_targets', 'reread_descriptions'], true)) {
     if (!ai_ready()) json_out(['error' => 'The AI key is not set on the server yet.'], 400);
     if ($action !== 'extract_resume' && trim((string) $user['resume_text']) === '') json_out(['error' => 'Add your resume and save it first.'], 400);
-    @set_time_limit(240);
+    @set_time_limit(300);
     session_write_close();
     try {
         if ($action === 'reread_descriptions') json_out(['ok' => true] + reread_descriptions($user, 2));
@@ -113,7 +113,7 @@ if ($action === 'accept_risk') {
             $uid = $user['id'];
             $st = db()->prepare('SELECT v FROM meta WHERE k = ?');
             $st->execute(["dur:web:$uid"]);
-            $est = max(40, min(300, (int) $st->fetchColumn() ?: 100));
+            $est = max(60, min(400, (int) $st->fetchColumn() ?: 180));
             $t0 = time();
             if (!run_begin('web', $uid, ['started' => $t0, 'step' => 'web', 'estimate' => $est], WEB_STALE)) {
                 json_out(['error' => 'A web search is already running.', 'busy' => true, 'runs' => runs_status($user)], 409);
@@ -124,12 +124,12 @@ if ($action === 'accept_risk') {
             run_put('web', $uid, ['started' => $t0, 'step' => 'boards', 'estimate' => $est]);
             $careers = watchlist_jobs($user);
             $pdo2 = db();
-            foreach (["dur:web:$uid" => (string) (time() - $t0), "last:web:$uid" => json_encode(['web' => $web, 'careers' => $careers, 'at' => time()])] as $k => $v) {
+            foreach (["dur:web:$uid" => (string) (time() - $t0), "last:web:$uid" => json_encode(['web' => $web, 'careers' => $careers, 'at' => time(), 'log' => $GLOBALS['web_log'] ?? null], JSON_UNESCAPED_UNICODE)] as $k => $v) {
                 $pdo2->prepare('DELETE FROM meta WHERE k = ?')->execute([$k]);
                 $pdo2->prepare('INSERT INTO meta (k, v) VALUES (?, ?)')->execute([$k, $v]);
             }
             run_clear('web', $uid);
-            json_out(['ok' => true, 'web' => $web, 'careers' => $careers, 'runs' => runs_status($user)]);
+            json_out(['ok' => true, 'web' => $web, 'careers' => $careers, 'log' => $GLOBALS['web_log'] ?? null, 'runs' => runs_status($user)]);
         }
         $built = build_profile($user);
         $profile = array_merge($user['profile'], ['summary' => $built['summary']]);
@@ -153,7 +153,7 @@ if ($action === 'accept_risk') {
     if (array_key_exists('naukri_experience', $in)) $prefs['naukri_experience'] = is_numeric($in['naukri_experience']) ? max(0, min(40, (int) $in['naukri_experience'])) : null;
     if (array_key_exists('watchlist', $in)) $prefs['watchlist'] = parse_watchlist($in['watchlist']);
     foreach (['remote_ok', 'reject_six_day', 'web_search'] as $k) if (array_key_exists($k, $in)) $prefs[$k] = !empty($in[$k]);
-    foreach (['exp_min' => [0, 50], 'exp_max' => [0, 50], 'min_match' => [0, 100], 'feed_minutes' => [0, 30], 'search_minutes' => [0, 30], 'max_age_days' => [0, 90], 'naukri_pages' => [1, 5]] as $k => [$lo, $hi]) {
+    foreach (['exp_min' => [0, 50], 'exp_max' => [0, 50], 'min_match' => [0, 100], 'best_match' => [0, 100], 'max_age_days_web' => [0, 90], 'feed_minutes' => [0, 30], 'search_minutes' => [0, 30], 'max_age_days' => [0, 90], 'naukri_pages' => [1, 5]] as $k => [$lo, $hi]) {
         if (isset($in[$k]) && is_numeric($in[$k])) $prefs[$k] = max($lo, min($hi, (float) $in[$k]));
     }
     if (isset($in['country'])) $prefs['country'] = cut(trim((string) $in['country']), 60) ?: 'India';

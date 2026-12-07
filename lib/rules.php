@@ -46,12 +46,17 @@ function tag_job(array $o, array $p): array
 
     $score = isset($o['match_score']) && is_numeric($o['match_score']) ? max(0, min(100, (int) $o['match_score'])) : 0;
     $min = (int) ($p['min_match'] ?? 50);
-    if ($score < $min) return ['not_fit', array_merge(["✗ match $score%, below your $min% bar"], $r)];
+    if ($score < $min) {
+        // Two different rejections: work the resume does not cover at all, and the right kind of work with too many gaps.
+        $why = ($o['role_fit'] ?? '') === 'different' ? "✗ different kind of role (match $score%)" : "✗ match $score%, below your $min% bar";
+        return ['not_fit', array_merge([$why], $r)];
+    }
     array_unshift($r, "✓ match $score%");
 
     $thin = ($o['jd_detail'] ?? 'full') === 'thin';
     if ($thin) $r[] = '? short post, little detail to judge';
     if ($loc === 'unknown' || $thin) return ['maybe_fit', $r];
-    if ($score >= 75 && ($loc === 'preferred' || $loc === 'remote')) return ['best_fit', $r];
+    if (($o['role_fit'] ?? '') === 'adjacent') $r[] = '~ different title, skills transfer';
+    if ($score >= (int) ($p['best_match'] ?? 70) && ($loc === 'preferred' || $loc === 'remote')) return ['best_fit', $r];
     return ['close_fit', $r];
 }

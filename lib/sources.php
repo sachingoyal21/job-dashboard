@@ -43,7 +43,7 @@ function html_to_text(string $html): string
 
 function add_job(array $user, string $key, string $source, array $j): bool
 {
-    if (too_old((string) ($j['posted'] ?? ''), now(), $user['prefs'])) return false; // freshness rule
+    if (too_old((string) ($j['posted'] ?? ''), now(), $user['prefs'], $source)) return false; // freshness rule
     $id = sha1($user['id'] . '|' . $key);
     $pdo = db();
     $has = $pdo->prepare('SELECT 1 FROM jobs2 WHERE id = ?');
@@ -57,22 +57,81 @@ function add_job(array $user, string $key, string $source, array $j): bool
     return true;
 }
 
-/** Daily AI web search for recent openings that fit the resume. Returns the number of new jobs added. */
+/** Openings already saved from the web and company pages in the last month, so a new search is told to look for others. */
+function known_openings(array $user, int $max = 60): string
+{
+    $st = db()->prepare("SELECT role, company, author, post_text FROM jobs2 WHERE user_id = ? AND source IN ('web', 'careers', 'target') AND captured_at >= ?
+        ORDER BY captured_at DESC LIMIT " . max(1, min(120, $max)));
+    $st->execute([$user['id'], gmdate('Y-m-d H:i:s', time() - 30 * 86400)]);
+    $lines = [];
+    foreach ($st->fetchAll() as $r) {
+        $role = trim((string) $r['role']) ?: trim((string) strtok((string) $r['post_text'], "\n"));
+        $company = trim((string) $r['company']) ?: trim((string) $r['author']);
+        if ($role !== '' && $company !== '') $lines[mb_strtolower("$company|$role")] = '- ' . cut($company, 60) . ': ' . cut($role, 90);
+    }
+    return implode("\n", $lines);
+}
+
+/**
+ * AI web search for recent openings, run when the user presses "Search the web".
+ * Two searches run side by side on the strongest model: one for the candidate's own kind of role, one for differently
+ * titled roles their skills transfer to. Both are told what is already saved. Returns the number of new jobs added;
+ * what happened to every opening found is left in $GLOBALS['web_log'] for the run log.
+ */
 function websearch_jobs(array $user): int
 {
     $p = $user['prefs'];
     $where = implode(', ', array_merge($p['locations_preferred'], $p['locations_ok'])) ?: $p['country'];
     if (!empty($p['remote_ok'])) $where .= ', or fully remote for people in ' . $p['country'];
+    $days = (int) ceil(max_age_for($p, 'web')) ?: 14;
+    $known = known_openings($user);
     $system = "You find current job openings for one job seeker using web search. Only report openings you saw in search results, with their real URLs. Never invent a job or a link.";
-    $ask = candidate_block($user) . "\n\nLocations: $where\nExperience range the candidate applies to: {$p['exp_min']} to {$p['exp_max']} years\nToday: " . gmdate('Y-m-d') . "\n\n"
-        . "Search for job openings posted in the last 14 days that this person could do well, judged by the work described, not only the job title. "
-        . "Run several different searches (different role names the resume supports, each location, remote; add words like \"careers\", \"greenhouse\", \"lever\", \"ashby\" to reach company pages). "
-        . "Report an opening ONLY if the result is the company's own careers page or an applicant-tracking page for one specific job (greenhouse, lever, ashby, workday, smartrecruiters, darwinbox, keka and similar). "
-        . "Do not report job-board or aggregator listings, search-result pages, or pages listing many jobs. Leave out anything whose location does not match.\n\n"
-        . "Return up to 10 openings, each in this exact form, and nothing else:\n<job>\ntitle: \ncompany: \nlocation: \nposted: (a date or \"3 days ago\" if the page shows it, otherwise the single word unknown)\nurl: \nabout: (2-4 sentences on responsibilities and requirements, from the page)\n</job>";
-    $tools = [['type' => 'web_search_20250305', 'name' => 'web_search', 'max_uses' => 6, 'blocked_domains' => ['linkedin.com', 'naukri.com', 'jooble.org', 'jobsfrontrunner.com', 'talent.com', 'jobrapido.com', 'simplyhired.co.in', 'glassdoor.co.in', 'indeed.com']]];
-    $raw = claude($user, 'websearch', $system, $ask, 10000, $tools);
-    return store_found_jobs($user, $raw, 'web', 10);
+    $focus = [
+        'own' => "Find openings for the kind of role the candidate holds now or has held: use the role names the resume supports "
+            . "(for a product manager, for example: product manager, senior product manager, AI product manager, product owner, growth or platform product manager).",
+        'adjacent' => "Find openings with a DIFFERENT title that this person's skills transfer to and that they could grow into. Work out from the resume which those are "
+            . "(for a product manager, for example: program or project manager, product operations, customer experience or support automation lead, business analyst, "
+            . "strategy or founder's office, AI solutions or implementation manager, consulting manager). Report a role only when most of its work is covered by skills "
+            . "the resume shows. Do not report roles with the candidate's own current title; another search covers those.",
+    ];
+    $asks = [];
+    foreach ($focus as $what) {
+        $asks[] = candidate_block($user) . "\n\nLocations: $where\nExperience range the candidate applies to: {$p['exp_min']} to {$p['exp_max']} years\nToday: " . gmdate('Y-m-d') . "\n\n"
+            . "TASK\n$what\nJudge by the work described, not only the job title.\n\n"
+            . "HOW TO SEARCH\nYou have 5 searches. Make every one different: another role name, another city, another site. Company job pages are indexed under "
+            . "applicant-tracking sites, so name the site in the query, for example \"product manager Gurgaon greenhouse\", \"lever Gurugram program manager\", "
+            . "\"ashby remote India product\", \"myworkdayjobs Gurgaon\", \"darwinbox careers\", \"keka careers\", \"smartrecruiters\", \"zohorecruit\", or \"<role> <city> careers apply\". "
+            . "Try the common alternate spelling of a city as well (Gurgaon and Gurugram). Prefer results that look recently posted.\n\n"
+            . "WHAT TO REPORT\nReport an opening ONLY if the result is the company's own careers page or an applicant-tracking page for one specific job "
+            . "(greenhouse, lever, ashby, workday, smartrecruiters, darwinbox, keka and similar). "
+            . "Do not report job-board or aggregator listings, search-result pages, or pages listing many jobs. Leave out anything whose location does not match, "
+            . "anything whose minimum experience is above {$p['exp_max']} years, and anything the page shows as posted more than $days days ago.\n\n"
+            . ($known !== '' ? "ALREADY SAVED. Do not report these again; look for others:\n$known\n\n" : '')
+            . "Return up to 8 openings, best match first, each in this exact form, and nothing else:\n<job>\ntitle: \ncompany: \nlocation: \nposted: (a date or \"3 days ago\" if the page shows it, otherwise the single word unknown)\nurl: \nabout: (2-4 sentences on responsibilities and requirements, from the page)\n</job>";
+    }
+    $tools = [['type' => 'web_search_20250305', 'name' => 'web_search', 'max_uses' => 5, 'blocked_domains' => ['linkedin.com', 'naukri.com', 'jooble.org', 'jobsfrontrunner.com', 'talent.com', 'jobrapido.com', 'simplyhired.co.in', 'glassdoor.co.in', 'indeed.com']]];
+    $log = ['model' => model_for('jobsearch'), 'found' => 0, 'added' => 0, 'dup' => 0, 'old' => 0, 'closed' => 0, 'board' => 0, 'bad' => 0, 'late' => 0, 'days' => $days, 'items' => [], 'note' => ''];
+    try {
+        $replies = claude_many($user, 'jobsearch', $system, $asks, 16000, $tools);
+    } catch (CapReached $e) {
+        throw $e;
+    } catch (Throwable $e) {
+        // The strongest model is not available on every key: fall back to the main model so the search still runs.
+        $log['note'] = 'The search model failed (' . cut($e->getMessage(), 120) . '), so this run used ' . ai_model() . '.';
+        $log['model'] = ai_model();
+        $replies = claude_many($user, 'jobsearch', $system, $asks, 16000, $tools, ai_model());
+    }
+    $GLOBALS['found_deadline'] = time() + 150; // reading each job page takes time; stop before the request is cut off
+    foreach ($replies as $raw) {
+        store_found($user, $raw, 'web', 8);
+        foreach ($GLOBALS['found_log'] ?? [] as $k => $v) {
+            if ($k === 'items') $log['items'] = array_slice(array_merge($log['items'], $v), 0, 24);
+            else $log[$k] += $v;
+        }
+    }
+    unset($GLOBALS['found_deadline']);
+    $GLOBALS['web_log'] = $log;
+    return $log['added'];
 }
 
 /** Saves the <job> blocks from a search reply. Returns [number added, company names seen]. */
@@ -230,23 +289,34 @@ function store_found(array $user, string $raw, string $source, int $max): array
     preg_match_all('~<job>(.*?)</job>~s', $raw, $m);
     $added = 0;
     $companies = [];
+    // What happened to each opening in this reply, for the run log.
+    $log = ['found' => 0, 'added' => 0, 'dup' => 0, 'old' => 0, 'closed' => 0, 'board' => 0, 'bad' => 0, 'late' => 0, 'items' => []];
+    $note = function (string $what, array $f) use (&$log) {
+        $log[$what]++;
+        $log['items'][] = ['title' => cut($f['title'] ?? '', 90), 'company' => cut($f['company'] ?? '', 60), 'posted' => cut($f['posted'] ?? '', 30), 'result' => $what];
+    };
     foreach (array_slice($m[1], 0, $max) as $block) {
+        $log['found']++;
         $f = [];
         foreach (['title', 'company', 'location', 'posted', 'url', 'about'] as $k) {
             $f[$k] = preg_match('~^\s*' . $k . ':\s*(.+?)\s*(?=^\s*(?:title|company|location|posted|url|about):|\z)~ims', $block, $mm) ? trim($mm[1]) : '';
         }
-        if (!preg_match('~^https?://~i', $f['url']) || $f['title'] === '') continue;
-        if (preg_match('~(^|\.)(linkedin\.com|naukri\.com|jooble\.org|talent\.com|indeed\.com)$~i', (string) parse_url($f['url'], PHP_URL_HOST))) continue;
+        if (!preg_match('~^https?://~i', $f['url']) || $f['title'] === '') { $note('bad', $f); continue; }
+        if (preg_match('~(^|\.)(linkedin\.com|naukri\.com|jooble\.org|talent\.com|indeed\.com)$~i', (string) parse_url($f['url'], PHP_URL_HOST))) { $note('board', $f); continue; }
         if (mb_strlen($f['posted']) > 30) $f['posted'] = 'unknown';
         $key = 'web:' . sha1($f['url']);
         $has = db()->prepare('SELECT 1 FROM jobs2 WHERE id = ?');
         $has->execute([sha1($user['id'] . '|' . $key)]);
-        if ($has->fetchColumn() || too_old($f['posted'], now(), $user['prefs'])) { $companies[] = mb_strtolower($f['company']); continue; }
-        $text = job_text($user, $f); // the real description, so the match is judged against it
-        if ($text === null) { $companies[] = mb_strtolower($f['company']); continue; } // posting already taken down
-        if (add_job($user, $key, $source, ['url' => $f['url'], 'company' => $f['company'], 'posted' => $f['posted'], 'text' => $text])) $added++;
         $companies[] = mb_strtolower($f['company']);
+        if ($has->fetchColumn()) { $note('dup', $f); continue; }
+        if (too_old($f['posted'], now(), $user['prefs'], $source)) { $note('old', $f); continue; }
+        if (isset($GLOBALS['found_deadline']) && time() > $GLOBALS['found_deadline']) { $note('late', $f); continue; } // left for the next run
+        $text = job_text($user, $f); // the real description, so the match is judged against it
+        if ($text === null) { $note('closed', $f); continue; } // posting already taken down
+        if (add_job($user, $key, $source, ['url' => $f['url'], 'company' => $f['company'], 'posted' => $f['posted'], 'text' => $text])) { $added++; $note('added', $f); }
+        else $note('dup', $f);
     }
+    $GLOBALS['found_log'] = $log;
     return [$added, $companies];
 }
 
@@ -274,13 +344,16 @@ function targets_jobs(array $user, int $n = 8): array
     $system = "You check specific companies' careers pages for one job seeker using web search. Only report openings you saw in search results, with their real URLs. Never invent a job or a link.";
     $ask = candidate_block($user) . "\n\nLocations: $where\nExperience range the candidate applies to: {$p['exp_min']} to {$p['exp_max']} years\nToday: " . gmdate('Y-m-d') . "\n\n"
         . "COMPANIES TO CHECK:\n$list\n"
-        . "For each company, search for its current openings in these locations that this person could do well, judged by the work described "
-        . "(for example \"<company> careers <city> product manager\"; vary the role words to what the resume supports). One or two searches per company. "
+        . "For each company, search for its current openings in these locations that this person could do well or grow into, judged by the work described and not by the title. "
+        . "A differently titled role counts when most of its work uses skills the resume shows (for a product manager, for example: program or project manager, "
+        . "product operations, business analyst, customer experience, strategy, AI solutions or consulting manager roles). "
+        . "(Search for example \"<company> careers <city> product manager\"; vary the role words to what the resume supports, including those other titles.) One or two searches per company. "
         . "Report an opening ONLY if the result is that company's own careers site or its applicant-tracking page for one specific job, in a matching location. "
         . "No job boards or aggregators. At most 2 openings per company; skip a company where you find nothing suitable.\n\n"
         . "Return each opening in this exact form:\n<job>\ntitle: \ncompany: (the name exactly as in the list above)\nlocation: \nposted: (a date or \"3 days ago\" if the page shows it, otherwise the single word unknown)\nurl: \nabout: (2-4 sentences on responsibilities and requirements, from the page)\n</job>\n\n"
         . "Then, for EVERY company in the list, one block in this exact form:\n<company>\nname: (exactly as in the list above)\n"
-        . "hires_here: (yes if your results show product, program, AI or similar roles the candidate fits at this company in these locations, on any site; no if they show roles here but none of that kind; unclear if you found nothing either way)\n"
+        . "hires_here: (yes if your results show roles at this company in these locations, on any site and under any title, whose work the candidate's skills fit or could grow into; "
+        . "no if they show roles here but none the candidate's skills transfer to; unclear if you found nothing either way)\n"
         . "roles: (up to 3 role titles you saw for these locations, comma separated, or the words none seen)\n"
         . "chance: (reach, match or safe: how realistic this company is for this candidate, weighing seniority, domain overlap and how selective it is known to be)\n"
         . "why: (one short sentence giving the main reason for that rating)\n</company>\nNothing else.";
@@ -515,7 +588,7 @@ function run_begin(string $kind, $uid, array $r, int $staleAfter): bool
     }
 }
 
-const WEB_STALE = 420;      // a web search never takes this long; after it the lock is ignored
+const WEB_STALE = 600;      // a web search never takes this long; after it the lock is ignored
 const TARGETS_STALE = 600;  // no batch for 10 minutes means the tab was closed
 const BATCH_BUSY = 260;
 
