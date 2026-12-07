@@ -222,7 +222,7 @@ function render() {
   if (!rows.length) {
     list.append(jobs.length
       ? emptyState('inbox', 'Nothing here', 'No jobs match this tab and these filters. Try another tab or widen the filters.')
-      : emptyState('inbox', 'No jobs yet', 'Run the extension on LinkedIn, or press "Search the web" to search for recent openings.'));
+      : emptyState('inbox', 'No jobs yet', runs.web ? 'The web search is running. Openings appear here as it finds them, in about three minutes.' : 'Press "Search the web" to look for recent openings, or run the extension on LinkedIn.'));
   } else {
     list.append(el('div', { class: 'listbox' }, rows.slice(0, 200).map(row)));
   }
@@ -343,6 +343,7 @@ async function renderSettings() {
     name: el('input', { type: 'text', value: me.name || '' }),
     resume: el('textarea', { rows: 14, placeholder: 'Paste the full text of your resume here' }, me.resume_text || ''),
     summary: el('textarea', { rows: 4 }, pr.summary || ''),
+    roles: el('textarea', { rows: 3, placeholder: 'One job title per line' }, (p.roles || []).join('\n')), rolesAdj: el('textarea', { rows: 3, placeholder: 'One job title per line' }, (p.roles_adjacent || []).join('\n')),
     phone: el('input', { type: 'text', value: pr.phone || '' }), email: el('input', { type: 'text', value: pr.email || '' }), linkedin: el('input', { type: 'text', value: pr.linkedin || '' }),
     pref: el('input', { type: 'text', value: p.locations_preferred.join(', ') }), ok: el('input', { type: 'text', value: p.locations_ok.join(', ') }),
     country: el('input', { type: 'text', value: p.country }),
@@ -353,7 +354,7 @@ async function renderSettings() {
     maxAgeWeb: el('input', { type: 'number', min: 0, max: 90, value: p.max_age_days_web ?? 10 }),
     searches: el('textarea', { rows: 5 }, p.searches.join('\n')), watch: el('textarea', { rows: 5, placeholder: 'Press "Suggest companies for my profile", or add lines like greenhouse:companyslug Company name' }, p.watchlist.join('\n')),
     maxAge: el('input', { type: 'number', min: 0, max: 90, value: p.max_age_days ?? 5 }),
-    nkSearches: el('textarea', { rows: 5, placeholder: 'Product Manager | Gurugram' }, (p.naukri_searches || []).join('\n')),
+    nkSearches: el('textarea', { rows: 5, placeholder: 'Job title | City' }, (p.naukri_searches || []).join('\n')),
     nkPages: el('input', { type: 'number', min: 1, max: 5, value: p.naukri_pages ?? 3 }), nkExp: el('input', { type: 'number', min: 0, max: 40, value: p.naukri_experience ?? '' }),
     feedMin: el('input', { type: 'number', min: 0, max: 30, value: p.feed_minutes }), searchMin: el('input', { type: 'number', min: 0, max: 30, value: p.search_minutes })
   };
@@ -363,7 +364,8 @@ async function renderSettings() {
     profile: { summary: f.summary.value, phone: f.phone.value, email: f.email.value, linkedin: f.linkedin.value },
     prefs: { locations_preferred: f.pref.value, locations_ok: f.ok.value, country: f.country.value, remote_ok: f.remote.checked, reject_six_day: f.six.checked, web_search: f.web.checked,
       exp_min: f.expMin.value, exp_max: f.expMax.value, min_match: f.minMatch.value, best_match: f.bestMatch.value, max_age_days_web: f.maxAgeWeb.value, searches: f.searches.value, watchlist: f.watch.value, feed_minutes: f.feedMin.value, search_minutes: f.searchMin.value,
-      max_age_days: f.maxAge.value, naukri_searches: f.nkSearches.value, naukri_pages: f.nkPages.value, naukri_experience: f.nkExp.value }
+      max_age_days: f.maxAge.value, naukri_searches: f.nkSearches.value, naukri_pages: f.nkPages.value, naukri_experience: f.nkExp.value,
+      roles: f.roles.value.split(/\r?\n/), roles_adjacent: f.rolesAdj.value.split(/\r?\n/) }
   });
   const save = async (rescore) => {
     msg.textContent = 'Saving…';
@@ -441,6 +443,8 @@ async function renderSettings() {
       el('div', { class: 'actions', style: 'margin-bottom:14px' }, upload, el('button', { class: 'dark', onclick: () => upload.click() }, 'Upload resume'), el('button', { onclick: build }, 'Rebuild profile summary')),
       field('Resume', f.resume),
       field('Profile summary', f.summary, 'Written by the AI from your resume. Edit freely.'),
+      el('div', { class: 'two' }, field('Roles you are looking for', f.roles, 'Job titles the web search, company check and matching aim at. Leave empty to let the AI work them out from your resume.'),
+        field('Other roles you are open to', f.rolesAdj, 'Differently titled jobs your experience fits.')),
       el('div', { class: 'three' }, field('Phone', f.phone), field('Email', f.email), field('LinkedIn', f.linkedin))),
     el('div', { class: 'panel', id: 'p-rules' }, el('h2', {}, 'Matching rules'), el('p', {}, 'Jobs that break these rules are rejected whatever their match score.'),
       el('div', { class: 'three' }, field('Preferred locations', f.pref, 'Comma separated. Can reach Best fit.'), field('Also acceptable', f.ok, 'Capped at Close fit.'), field('Country', f.country)),
@@ -463,6 +467,7 @@ async function renderSettings() {
     ext,
     el('div', { class: 'panel', id: 'p-account' }, el('h2', {}, 'Account'),
       el('p', {}, `AI usage this month: $${me.month_cost.toFixed(2)}` + (me.cap_usd === null ? '' : ` of $${me.cap_usd.toFixed(0)}`)),
+      el('p', { style: 'margin:10px 0 14px' }, el('a', { class: 'btn', href: './?setup=1' }, 'Run setup again'), el('span', { class: 'muted small', style: 'margin-left:10px' }, 'Goes through the six setup screens with what you have saved. Nothing changes until you press Continue on a screen.')),
       el('div', { class: 'actions' }, pw, el('button', { onclick: async () => { try { await api('me.php', { action: 'password', password: pw.value }); pw.value = ''; pwMsg.textContent = 'Password changed.'; } catch (e) { pwMsg.textContent = e.message; } } }, 'Change password'), pwMsg)))));
 }
 
@@ -649,7 +654,7 @@ function hbar(label, n, max, text, soft) {
   return el('div', { class: 'hb' }, el('span', {}, label), el('div', { class: 'track' }, el('i', { class: soft ? 'soft' : '', style: `width:${max ? Math.max(n ? 2 : 0, Math.round((n / max) * 100)) : 0}%` })), el('span', { class: 'val' }, text ?? String(n)));
 }
 const pct = (a, b) => (b ? Math.round((a / b) * 100) + '%' : '–');
-const KINDS = { score: 'Matching jobs', draft: 'Writing drafts', lookup: 'Company lookups', websearch: 'Target company check', jobsearch: 'Web search for openings', watchlist: 'Company suggestions', tailor: 'Resume points', extract: 'Reading resumes', profile: 'Building profiles' };
+const KINDS = { score: 'Matching jobs', draft: 'Writing drafts', lookup: 'Company lookups', websearch: 'Target company check', jobsearch: 'Web search for openings', watchlist: 'Company suggestions', tailor: 'Resume points', extract: 'Reading resumes', profile: 'Building profiles', targets: 'Building company lists' };
 
 async function renderInsights() {
   const root = $('v-insights');
@@ -752,7 +757,7 @@ async function renderAdmin() {
       el('div', { class: 'actions' }, uName, fName, el('span', { class: 'muted' }, 'Cap $'), cap, el('button', { class: 'dark', onclick: () => act({ action: 'invite', username: uName.value, name: fName.value, cap_usd: cap.value }) }, 'Create invite link')),
       msg),
     el('div', { class: 'panel' }, el('h2', {}, 'AI usage this month'), el('p', {}, 'Model: ' + d.model),
-      el('div', { class: 'tablebox' }, el('table', {}, el('tr', {}, ['Task', 'Calls', 'Cost'].map((h) => el('th', {}, h))), d.usage_by_kind.map((k) => el('tr', {}, el('td', {}, { score: 'Matching jobs', draft: 'Writing drafts', lookup: 'Company lookups', websearch: 'Web job search', watchlist: 'Company suggestions', tailor: 'Resume points', extract: 'Reading resumes', profile: 'Building profiles' }[k.kind] || k.kind), el('td', {}, String(k.calls)), el('td', {}, '$' + k.cost.toFixed(2)))))),
+      el('div', { class: 'tablebox' }, el('table', {}, el('tr', {}, ['Task', 'Calls', 'Cost'].map((h) => el('th', {}, h))), d.usage_by_kind.map((k) => el('tr', {}, el('td', {}, { score: 'Matching jobs', draft: 'Writing drafts', lookup: 'Company lookups', websearch: 'Web job search', watchlist: 'Company suggestions', tailor: 'Resume points', extract: 'Reading resumes', profile: 'Building profiles', targets: 'Building company lists', jobsearch: 'Web search for openings' }[k.kind] || k.kind), el('td', {}, String(k.calls)), el('td', {}, '$' + k.cost.toFixed(2)))))),
       d.last_ai_error ? el('p', { class: 'err', style: 'margin-top:10px' }, 'Last AI error: ' + d.last_ai_error) : null));
 }
 
@@ -790,6 +795,12 @@ if ($('list')) {
   }, 6000);
   window.addEventListener('hashchange', route);
   route();
+  // Arriving from setup with "Find my first jobs": start the web search once, and drop the marker so a refresh does not repeat it.
+  const arrived = new URLSearchParams(location.search);
+  if (arrived.has('first') || arrived.has('ready')) {
+    history.replaceState(null, '', location.pathname + '#jobs');
+    if (arrived.has('first')) searchWeb().catch((e) => toast(e.message));
+  }
   api('me.php').then((m) => {
     $('usage').textContent = '$' + m.month_cost.toFixed(2) + (m.cap_usd === null ? ' spent' : ' of $' + m.cap_usd.toFixed(0));
     $('navTargets').textContent = String(m.targets.total);

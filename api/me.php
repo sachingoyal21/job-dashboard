@@ -20,6 +20,7 @@ function me_out(array $u): void
         'risk_accepted' => $accepted, 'api_token' => $accepted ? $u['api_token'] : null,
         'month_cost' => round(month_cost($u['id']), 2), 'cap_usd' => $u['cap_usd'] === null ? null : (float) $u['cap_usd'],
         'ai_ready' => ai_ready(), 'resume_changed' => !empty($u['_resume_changed']), 'targets' => targets_summary($u),
+        'onboarded' => !empty($u['onboarded_at']), 'ext_seen' => !empty($u['ext_seen_at']),
     ]);
 }
 
@@ -152,6 +153,8 @@ if ($action === 'accept_risk') {
     if (array_key_exists('naukri_searches', $in)) $prefs['naukri_searches'] = str_list($in['naukri_searches'], 12, 80);
     if (array_key_exists('naukri_experience', $in)) $prefs['naukri_experience'] = is_numeric($in['naukri_experience']) ? max(0, min(40, (int) $in['naukri_experience'])) : null;
     if (array_key_exists('watchlist', $in)) $prefs['watchlist'] = parse_watchlist($in['watchlist']);
+    if (array_key_exists('roles', $in)) $prefs['roles'] = str_list($in['roles'], 6, 60);
+    if (array_key_exists('roles_adjacent', $in)) $prefs['roles_adjacent'] = str_list($in['roles_adjacent'], 5, 60);
     foreach (['remote_ok', 'reject_six_day', 'web_search'] as $k) if (array_key_exists($k, $in)) $prefs[$k] = !empty($in[$k]);
     foreach (['exp_min' => [0, 50], 'exp_max' => [0, 50], 'min_match' => [0, 100], 'best_match' => [0, 100], 'max_age_days_web' => [0, 90], 'feed_minutes' => [0, 30], 'search_minutes' => [0, 30], 'max_age_days' => [0, 90], 'naukri_pages' => [1, 5]] as $k => [$lo, $hi]) {
         if (isset($in[$k]) && is_numeric($in[$k])) $prefs[$k] = max($lo, min($hi, (float) $in[$k]));
@@ -170,11 +173,7 @@ if ($action === 'accept_risk') {
         ->execute([$name, $resume, json_encode($profile, JSON_UNESCAPED_UNICODE), json_encode($prefs, JSON_UNESCAPED_UNICODE), $user['id']]);
     // Changed rules or resume: re-read open jobs the old rules did not hard-reject. Applied and skipped jobs are left alone.
     if ($resumeChanged) {
-        // A new resume changes everything built from the old one: re-read open jobs and drop drafts that quote the old resume.
-        $pdo->prepare("UPDATE jobs2 SET draft_subject = NULL, draft_body = NULL, dm_body = NULL, resume_points = NULL, company_note = NULL
-            WHERE user_id = ? AND status IN ('new', 'to_apply')")->execute([$user['id']]);
-        $pdo->prepare("UPDATE jobs2 SET ai_done = 0, ai_tries = 0 WHERE user_id = ? AND ai_done = 1 AND is_job = 1 AND status IN ('new', 'to_apply') AND captured_at >= ?")
-            ->execute([$user['id'], gmdate('Y-m-d H:i:s', time() - 45 * 86400)]);
+        reset_for_new_resume($user['id']);
         $fresh = user_by('id', $user['id']);
         me_out($fresh + ['_resume_changed' => true]);
     }

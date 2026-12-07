@@ -28,6 +28,8 @@ function ico(string $d): string
     return '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="' . $d . '"/></svg>';
 }
 $name = $me ? ($me['name'] ?: $me['username']) : '';
+// New people go through setup once. Anyone can open it again from Settings.
+$setup = $me && (empty($me['onboarded_at']) || isset($_GET['setup']));
 ?><!doctype html>
 <html lang="en">
 <head>
@@ -35,7 +37,7 @@ $name = $me ? ($me['name'] ?: $me['username']) : '';
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <title>Job dashboard</title>
-<link rel="stylesheet" href="assets/app.css?v=9">
+<link rel="stylesheet" href="assets/app.css?v=10">
 </head>
 <?php if (!$me): ?>
 <body class="auth">
@@ -49,6 +51,19 @@ $name = $me ? ($me['name'] ?: $me['username']) : '';
     <button class="dark">Sign in</button>
   </form>
 </div>
+</body>
+<?php elseif ($setup): ?>
+<body class="setup">
+<header class="setup-top">
+  <div class="brand">Job dashboard</div>
+  <div class="grow"></div>
+  <?php if (!empty($me['onboarded_at'])): ?><a class="btn" href="./">Back to dashboard</a><?php endif; ?>
+  <a class="btn ghost" href="?logout=1">Log out</a>
+</header>
+<main id="setup" data-rerun="<?= empty($me['onboarded_at']) ? '0' : '1' ?>"><p class="muted">Loading…</p></main>
+<div id="toast" role="status"></div>
+<script src="assets/app.js?v=16"></script>
+<script src="assets/onboard.js?v=1"></script>
 </body>
 <?php else: ?>
 <body>
@@ -132,7 +147,7 @@ $name = $me ? ($me['name'] ?: $me['username']) : '';
   </div>
 </dialog>
 <div id="toast" role="status"></div>
-<script src="assets/app.js?v=15"></script>
+<script src="assets/app.js?v=16"></script>
 </body>
 <?php endif; ?>
 </html>

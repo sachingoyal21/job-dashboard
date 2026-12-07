@@ -15,13 +15,13 @@ if ($u && $_SERVER['REQUEST_METHOD'] === 'POST') {
         db()->prepare("UPDATE users SET password_hash = ?, status = 'active', invite_code = NULL WHERE id = ?")->execute([password_hash($pass, PASSWORD_DEFAULT), $u['id']]);
         session_regenerate_id(true);
         $_SESSION['uid'] = $u['id'];
-        header('Location: ./#settings');
+        header('Location: ./');
         exit;
     }
 }
 ?><!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex, nofollow"><title>Join the job dashboard</title><link rel="stylesheet" href="assets/app.css?v=6"></head>
+<meta name="robots" content="noindex, nofollow"><title>Join the job dashboard</title><link rel="stylesheet" href="assets/app.css?v=10"></head>
 <body class="auth">
 <div class="login">
   <div class="brand">Job dashboard</div>

@@ -185,6 +185,25 @@ function candidate_block(array $user): string
     return "CANDIDATE RESUME\n" . cut($user['resume_text'] ?: ($p['summary'] ?? ''), 9000);
 }
 
+/** The job titles the user said they want, for the AI's instructions. Empty when they have not said, and the AI works from the resume alone. */
+function roles_block(array $user): string
+{
+    $own = implode(', ', array_filter((array) ($user['prefs']['roles'] ?? []), 'is_string'));
+    $adj = implode(', ', array_filter((array) ($user['prefs']['roles_adjacent'] ?? []), 'is_string'));
+    if ($own === '' && $adj === '') return '';
+    return "ROLES THE CANDIDATE IS LOOKING FOR\n" . ($own !== '' ? "Main roles: $own\n" : '') . ($adj !== '' ? "Also open to: $adj\n" : '');
+}
+
+/** A new resume changes everything built from the old one: open jobs are re-read and drafts that quote the old resume are dropped. */
+function reset_for_new_resume(string $userId): void
+{
+    $pdo = db();
+    $pdo->prepare("UPDATE jobs2 SET draft_subject = NULL, draft_body = NULL, dm_body = NULL, resume_points = NULL, company_note = NULL
+        WHERE user_id = ? AND status IN ('new', 'to_apply')")->execute([$userId]);
+    $pdo->prepare("UPDATE jobs2 SET ai_done = 0, ai_tries = 0 WHERE user_id = ? AND ai_done = 1 AND is_job = 1 AND status IN ('new', 'to_apply') AND captured_at >= ?")
+        ->execute([$userId, gmdate('Y-m-d H:i:s', time() - 45 * 86400)]);
+}
+
 // ---------- Scoring ----------
 function pending_count(?string $userId = null): int
 {
@@ -199,10 +218,12 @@ function score_system(array $user): string
     $p = $user['prefs'];
     $pref = implode(', ', $p['locations_preferred']) ?: 'none given';
     $ok = implode(', ', $p['locations_ok']) ?: 'none given';
+    $roles = roles_block($user);
     return "You screen job posts for one job seeker and judge how well each job fits what this person can actually do. "
         . "Read every post completely. Report only what the post says; use null or \"unknown\" when it does not say.\n\n"
         . candidate_block($user) . "\n\n"
         . "LOCATIONS\nPreferred: $pref\nAlso acceptable: $ok\nCandidate's country: {$p['country']}\n\n"
+        . ($roles !== '' ? $roles . "\n" : '')
         . "Return ONLY a JSON array with one object per post. Every object must contain ALL of these keys, in this order: "
         . "n, is_job, role, company, exp_min, exp_max, location_text, location_class, work_mode, working_days, apply_methods, apply_email, apply_link, "
         . "jd_detail, role_fit, match_score, strengths, gaps, summary.\n\nWhat each key means:\n"
@@ -211,7 +232,7 @@ function score_system(array $user): string
         . "role (job title; if several roles are listed pick the one this candidate fits best), company (string or null),\n"
         . "exp_min, exp_max (years as numbers or null; \"5+ years\" -> 5 and null; \"3-6 yrs\" -> 3 and 6; not stated -> null and null),\n"
         . "location_text (as written, or null),\n"
-        . "location_class: \"preferred\" if the job is in a preferred location (treat common alternate names as the same city, e.g. Gurgaon = Gurugram); "
+        . "location_class: \"preferred\" if the job is in a preferred location (treat common alternate names as the same city, e.g. Gurgaon = Gurugram, Bangalore = Bengaluru); "
         . "\"acceptable\" if in an also-acceptable location; \"remote\" only if fully remote and open to people in the candidate's country; "
         . "\"other\" for a different named city or country, including hybrid there or remote limited to another country; "
         . "\"unknown\" if no city is stated (a bare country or \"PAN India\" is unknown). With several locations choose the best for the candidate: preferred, remote, acceptable, other.\n"
@@ -219,10 +240,10 @@ function score_system(array $user): string
         . "apply_methods (array with any of \"email\", \"dm\", \"link\": email = send CV to an address; dm = message, DM or comment; link = URL, careers page, form or job link),\n"
         . "apply_email (string or null), apply_link (string or null),\n"
         . "jd_detail (\"full\" if the post describes responsibilities or requirements; \"thin\" if it is little more than a title),\n"
-        . "role_fit: \"same\" if this is the kind of role the candidate holds or has held; \"adjacent\" if the title or function is different "
-        . "(for example project or program manager, business analyst, product operations, customer experience, consulting or strategy manager) but the work mostly uses "
-        . "skills the resume shows and the candidate could reasonably grow into the rest; \"different\" if the core work needs skills the resume does not show "
-        . "(for example software engineering, field sales, accounting, audit, design, HR).\n"
+        . "role_fit: \"same\" if this is the kind of role the candidate holds or has held" . ($roles !== '' ? ', or one of their main roles listed above' : '') . "; "
+        . "\"adjacent\" if the title or function is different from the candidate's own but the work mostly uses skills the resume shows and the candidate "
+        . "could reasonably grow into the rest" . ($roles !== '' ? ' (a role listed above as "also open to" is adjacent when its work fits)' : '') . "; "
+        . "\"different\" if the core work needs skills the resume does not show, whatever the title. Decide this from this resume, not from what is usual for the title.\n"
         . "match_score (0-100): how well the resume matches what THIS job asks for in responsibilities, skills, domain and seniority. Judge ability, not job titles. "
         . "The candidate is open to differently titled roles when their skills transfer and they could grow into the role, so never mark a job down for its title or "
         . "function name alone: score the work described against the evidence in the resume, and count a skill shown in another setting as evidence. "
@@ -482,7 +503,7 @@ function draft_message(array $user, array $job, string $type): array
         $ask = "Write an APPLICATION EMAIL. Body 60 to 90 words, never more than 95 (the sign-off does not count). Paragraphs in this order: opener; proof 1; proof 2; "
             . "optional company line; then \"Resume attached.\" followed by the one question. Sign off with the name, then phone, then LinkedIn, each on its own line.\n"
             . "Subject: 4 to 9 words in the form \"<exact role>" . "<, job ID if the post shows one>: <the single fact most relevant to this job>\", for example "
-            . "\"Product Manager, Payments: built a B2B wealth platform\". Never \"Application for\" or \"Job application\". If the post demands a subject format, use that instead.";
+            . "\"Financial Analyst, FP&A: cut monthly close from 9 days to 5\" or \"Product Manager, Payments: built a B2B wealth platform\". Never \"Application for\" or \"Job application\". If the post demands a subject format, use that instead.";
     }
     $ask .= "\n\nReturn exactly this and nothing else:\n"
         . "<plan>requirement 1 in the job's words => the resume fact used | requirement 2 => the resume fact used (or \"gap, said so\") | ask chosen</plan>\n"
@@ -587,7 +608,40 @@ function build_profile(array $user): array
         candidate_block($user) . "\n\nPreferred job locations: $where\n\n"
         . "Return exactly:\n<summary>3 sentences, first person left out, covering years of experience, main domains and the two strongest results with numbers</summary>\n"
         . "<years>total years of professional experience as a number</years>\n"
-        . "<searches>5 LinkedIn post-search phrases, one per line, that would surface hiring posts this person fits (e.g. \"hiring product manager Gurugram\"). "
+        . "<searches>5 LinkedIn post-search phrases, one per line, that would surface hiring posts this person fits, each in the form \"hiring <job title> <city>\" using their own titles and the locations above. "
         . "Three for their main role, two for adjacent roles their experience supports.</searches>", 4000);
     return ['summary' => cut(tag_of($raw, 'summary'), 1200), 'years' => (float) tag_of($raw, 'years'), 'searches' => str_list(tag_of($raw, 'searches'), 6)];
+}
+
+/**
+ * Reads a resume into the details the setup screens pre-fill: contact details, a summary, years of experience,
+ * where the person is, and the job titles to search for. Returns plain values; nothing is saved here.
+ */
+function read_profile(array $user): array
+{
+    $raw = claude($user, 'profile', 'You read one resume and pull out the facts a job-search tool needs. Report only what the resume supports. Never invent contact details.',
+        candidate_block($user) . "\n\nToday: " . gmdate('Y-m-d') . "\n\n"
+        . "Return ONLY a JSON object with exactly these keys:\n"
+        . "name (the person's full name as written),\n"
+        . "email, phone, linkedin (as written in the resume, or an empty string when absent; linkedin as a full address when one is given),\n"
+        . "city (the city the person lives or works in now, taken from the resume header or the most recent job; empty string if not stated),\n"
+        . "country (the country of that city; empty string if it cannot be told),\n"
+        . "years (total years of professional experience as a number, counted from the dates in the resume; internships count half),\n"
+        . "current_title (their present or most recent job title),\n"
+        . "field (two to four words naming their line of work, in the words recruiters in that field use),\n"
+        . "summary (3 sentences, first person left out, covering years of experience, main domains and the two strongest results with numbers),\n"
+        . "roles (array of 3 to 5 job titles this person should search for now: their own kind of role at the level their experience supports, "
+        . "worded the way employers title these jobs, most fitting first),\n"
+        . "roles_adjacent (array of 2 to 4 differently titled roles that most of their experience transfers to and that they could grow into).\n"
+        . "Take every title from what this resume shows the person has done. No commentary and no markdown.", 4000);
+    $d = extract_json($raw, '{', '}');
+    if (!is_array($d)) throw new RuntimeException('The AI could not read the resume. Try again, or fill in the details yourself.');
+    $str = fn($k, $n) => cut(trim(is_string($d[$k] ?? null) ? $d[$k] : ''), $n);
+    $years = is_numeric($d['years'] ?? null) ? max(0, min(50, round((float) $d['years'], 1))) : null;
+    return [
+        'name' => $str('name', 120), 'email' => $str('email', 120), 'phone' => $str('phone', 40), 'linkedin' => $str('linkedin', 160),
+        'city' => $str('city', 60), 'country' => $str('country', 60), 'years' => $years, 'current_title' => $str('current_title', 120),
+        'field' => $str('field', 60), 'summary' => $str('summary', 1200),
+        'roles' => str_list($d['roles'] ?? [], 6, 60), 'roles_adjacent' => str_list($d['roles_adjacent'] ?? [], 5, 60),
+    ];
 }

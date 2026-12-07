@@ -86,22 +86,25 @@ function websearch_jobs(array $user): int
     $days = (int) ceil(max_age_for($p, 'web')) ?: 14;
     $known = known_openings($user);
     $system = "You find current job openings for one job seeker using web search. Only report openings you saw in search results, with their real URLs. Never invent a job or a link.";
+    $roles = array_filter((array) ($p['roles'] ?? []), 'is_string');
+    $adjacent = array_filter((array) ($p['roles_adjacent'] ?? []), 'is_string');
     $focus = [
-        'own' => "Find openings for the kind of role the candidate holds now or has held: use the role names the resume supports "
-            . "(for a product manager, for example: product manager, senior product manager, AI product manager, product owner, growth or platform product manager).",
-        'adjacent' => "Find openings with a DIFFERENT title that this person's skills transfer to and that they could grow into. Work out from the resume which those are "
-            . "(for a product manager, for example: program or project manager, product operations, customer experience or support automation lead, business analyst, "
-            . "strategy or founder's office, AI solutions or implementation manager, consulting manager). Report a role only when most of its work is covered by skills "
-            . "the resume shows. Do not report roles with the candidate's own current title; another search covers those.",
+        'own' => "Find openings for the kind of role the candidate holds now or has held. "
+            . ($roles ? 'They are looking for: ' . implode(', ', $roles) . '. Use these titles and close variants of them.'
+                : 'Work out from the resume which job titles those are, and use them and close variants of them.'),
+        'adjacent' => "Find openings with a DIFFERENT title that this person's skills transfer to and that they could grow into. "
+            . ($adjacent ? 'They are open to: ' . implode(', ', $adjacent) . '. Add others the resume supports.' : 'Work out from the resume which those are.')
+            . " Report a role only when most of its work is covered by skills the resume shows. Do not report roles with the candidate's own current title; another search covers those.",
     ];
     $asks = [];
     foreach ($focus as $what) {
         $asks[] = candidate_block($user) . "\n\nLocations: $where\nExperience range the candidate applies to: {$p['exp_min']} to {$p['exp_max']} years\nToday: " . gmdate('Y-m-d') . "\n\n"
             . "TASK\n$what\nJudge by the work described, not only the job title.\n\n"
             . "HOW TO SEARCH\nYou have 5 searches. Make every one different: another role name, another city, another site. Company job pages are indexed under "
-            . "applicant-tracking sites, so name the site in the query, for example \"product manager Gurgaon greenhouse\", \"lever Gurugram program manager\", "
-            . "\"ashby remote India product\", \"myworkdayjobs Gurgaon\", \"darwinbox careers\", \"keka careers\", \"smartrecruiters\", \"zohorecruit\", or \"<role> <city> careers apply\". "
-            . "Try the common alternate spelling of a city as well (Gurgaon and Gurugram). Prefer results that look recently posted.\n\n"
+            . "applicant-tracking sites, so name the site in the query, in forms such as \"<role> <city> greenhouse\", \"lever <city> <role>\", "
+            . "\"ashby remote <country> <role>\", \"myworkdayjobs <city> <role>\", \"<role> smartrecruiters <city>\", \"darwinbox careers <role>\", \"keka careers <role>\", "
+            . "\"zohorecruit <role>\", or \"<role> <city> careers apply\", with the candidate's own role names and locations in place of <role>, <city> and <country>. "
+            . "When a city goes by two names (Gurgaon and Gurugram, Bangalore and Bengaluru), try both. Prefer results that look recently posted.\n\n"
             . "WHAT TO REPORT\nReport an opening ONLY if the result is the company's own careers page or an applicant-tracking page for one specific job "
             . "(greenhouse, lever, ashby, workday, smartrecruiters, darwinbox, keka and similar). "
             . "Do not report job-board or aggregator listings, search-result pages, or pages listing many jobs. Leave out anything whose location does not match, "
@@ -339,15 +342,18 @@ function targets_jobs(array $user, int $n = 8): array
     $p = $user['prefs'];
     $where = implode(', ', array_merge($p['locations_preferred'], $p['locations_ok'])) ?: $p['country'];
     if (!empty($p['remote_ok'])) $where .= ', or fully remote for people in ' . $p['country'];
+    $own = implode(', ', array_filter((array) ($p['roles'] ?? []), 'is_string'));
+    $adj = implode(', ', array_filter((array) ($p['roles_adjacent'] ?? []), 'is_string'));
+    $rolesLine = ($own !== '' ? "The candidate is looking for: $own." : '') . ($adj !== '' ? ($own !== '' ? ' ' : '') . "They are also open to: $adj." : '');
     $list = '';
     foreach ($batch as $t) $list .= '- ' . $t['name'] . ($t['info'] ? ' (' . $t['info'] . ')' : '') . "\n";
     $system = "You check specific companies' careers pages for one job seeker using web search. Only report openings you saw in search results, with their real URLs. Never invent a job or a link.";
     $ask = candidate_block($user) . "\n\nLocations: $where\nExperience range the candidate applies to: {$p['exp_min']} to {$p['exp_max']} years\nToday: " . gmdate('Y-m-d') . "\n\n"
         . "COMPANIES TO CHECK:\n$list\n"
         . "For each company, search for its current openings in these locations that this person could do well or grow into, judged by the work described and not by the title. "
-        . "A differently titled role counts when most of its work uses skills the resume shows (for a product manager, for example: program or project manager, "
-        . "product operations, business analyst, customer experience, strategy, AI solutions or consulting manager roles). "
-        . "(Search for example \"<company> careers <city> product manager\"; vary the role words to what the resume supports, including those other titles.) One or two searches per company. "
+        . "A differently titled role counts when most of its work uses skills the resume shows. "
+        . ($rolesLine !== '' ? $rolesLine . ' ' : '')
+        . "(Search in the form \"<company> careers <city> <role>\"; use the role words the resume supports, including those other titles.) One or two searches per company. "
         . "Report an opening ONLY if the result is that company's own careers site or its applicant-tracking page for one specific job, in a matching location. "
         . "No job boards or aggregators. At most 2 openings per company; skip a company where you find nothing suitable.\n\n"
         . "Return each opening in this exact form:\n<job>\ntitle: \ncompany: (the name exactly as in the list above)\nlocation: \nposted: (a date or \"3 days ago\" if the page shows it, otherwise the single word unknown)\nurl: \nabout: (2-4 sentences on responsibilities and requirements, from the page)\n</job>\n\n"
@@ -417,6 +423,99 @@ function save_targets(array $user, $input): int
     return count($rows);
 }
 
+/** Adds companies to the user's target list without touching the ones already there. Returns how many were new. */
+function add_targets(array $user, array $items): int
+{
+    $pdo = db();
+    $st = $pdo->prepare('SELECT name FROM targets WHERE user_id = ?');
+    $st->execute([$user['id']]);
+    $have = [];
+    foreach ($st->fetchAll() as $t) $have[target_key($t['name'])] = true;
+    $ins = $pdo->prepare('INSERT INTO targets (id, user_id, name, info, priority) VALUES (?,?,?,?,?)');
+    $added = 0;
+    foreach ($items as $it) {
+        $name = cut(trim((string) ($it['name'] ?? '')), 190);
+        $key = target_key($name);
+        if ($key === '' || isset($have[$key]) || count($have) >= 400) continue;
+        $have[$key] = true;
+        try {
+            $ins->execute([sha1($user['id'] . '|t|' . mb_strtolower($name)), $user['id'], $name, cut(trim((string) ($it['info'] ?? '')), 250), max(1, min(3, (int) ($it['priority'] ?? 2)))]);
+            $added++;
+        } catch (Throwable $e) { /* the same name arrived from another request */ }
+    }
+    return $added;
+}
+
+/** "Deloitte India (Consulting)" and "deloitte india" are the same company. */
+function target_key(string $name): string
+{
+    return preg_replace('/[^\p{L}\p{N}]+/u', '', mb_strtolower(preg_replace('/\s*\(.*$/', '', $name) ?? $name)) ?? '';
+}
+
+// The kinds of employer a starting list is drawn from. Each is adapted to the user's own field by the AI.
+const TARGET_GROUPS = [
+    ['Multinationals', 'large multinational companies and their global capability, technology, operations or shared-service centres'],
+    ['Consulting and services', 'consulting, advisory, audit, professional-services and IT-services firms, including the Big 4'],
+    ['Financial services', 'banks, insurers, asset managers, payments and other financial-services companies, including their captive centres'],
+    ['Own industry', "established companies in the industries this resume shows experience in, and their direct competitors"],
+    ['Product and internet', 'established product, software, internet and consumer companies headquartered there or with large teams there'],
+    ['Startups and scale-ups', 'venture-funded startups and growth-stage companies (Series A and later)'],
+    ['Other employers', 'any other well-known employers that regularly hire this kind of role there, whichever suit this resume: agencies, studios, hospitals, schools, manufacturers, retailers, media, non-profits or public bodies'],
+    ['More like these', 'more companies of any of the kinds above that are not on the list yet, mid-sized and less famous ones included'],
+    ['More like these', 'more employers in or near these locations that hire this kind of role and are not on the list yet, of any size or kind'],
+    ['More like these', 'companies in other industries that still employ people in these roles in these locations and are not on the list yet'],
+];
+const TARGET_GOAL = 210;       // the list is built until it holds at least this many companies
+const TARGET_PER_REQUEST = 2;  // groups asked for side by side in one request
+
+/**
+ * Builds part of a starting target list from the user's resume, roles and locations: two groups of employers per call.
+ * $from is the first group to ask for. Returns ['added' => n, 'next' => index of the next group, or null when the list is done].
+ * No web search: the names come from what the model knows, and the company check later confirms who is hiring.
+ */
+function build_targets(array $user, int $from): array
+{
+    $p = $user['prefs'];
+    $where = implode(', ', array_merge($p['locations_preferred'], $p['locations_ok'])) ?: $p['country'];
+    $st = db()->prepare('SELECT name FROM targets WHERE user_id = ? ORDER BY name');
+    $st->execute([$user['id']]);
+    $names = array_column($st->fetchAll(), 'name');
+    $groups = array_slice(TARGET_GROUPS, $from, TARGET_PER_REQUEST, true);
+    if (!$groups || count($names) >= 400) return ['added' => 0, 'next' => null, 'total' => count($names)];
+    $system = "You build a list of employers for one job seeker to target. List only real companies that you are confident have an office in the named "
+        . "locations, or that hire remotely in the named country. Never invent a company, and leave out any you are unsure about.";
+    $asks = [];
+    foreach ($groups as [$label, $what]) {
+        $asks[] = candidate_block($user) . "\n\n" . roles_block($user) . "Locations: $where" . (!empty($p['remote_ok']) ? ", or fully remote in {$p['country']}" : '') . "\n"
+            . "Experience range the candidate applies to: {$p['exp_min']} to {$p['exp_max']} years\n\n"
+            . "GROUP TO LIST: $what.\n"
+            . "List the employers in this group, in these locations, that employ people in this candidate's kind of role. Fit the group to this person's own field; "
+            . "if the group hardly applies to their field, list fewer rather than padding. Mix well-known names with ones that are easier to get into. Leave out the candidate's present employer.\n\n"
+            . ($names ? "ALREADY ON THE LIST. Do not repeat any of these:\n" . implode(', ', array_map(fn($n) => cut($n, 50), array_slice($names, 0, 400))) . "\n\n" : '')
+            . "Return up to 45 lines inside <companies></companies>, one company per line, exactly as:\n"
+            . "Company name | 4 to 9 words: what the company is and why it suits this candidate | High, Medium or Low\n"
+            . "The last part is how realistic and relevant the company is for this candidate, weighing their seniority, domain overlap and how selective the company is. "
+            . "Use the name people know the company by, with no legal suffix. Nothing outside the tags.";
+    }
+    $replies = claude_many($user, 'targets', $system, $asks, 6000);
+    $prio = ['high' => 3, 'medium' => 2, 'low' => 1];
+    $items = [];
+    $i = 0;
+    foreach ($groups as [$label]) {
+        foreach (preg_split('/\R/', tag_of((string) ($replies[$i++] ?? ''), 'companies')) ?: [] as $line) {
+            $parts = array_map('trim', explode('|', trim($line, " \t-*•")));
+            if (($parts[0] ?? '') === '' || mb_strlen($parts[0]) > 80) continue;
+            $items[] = ['name' => $parts[0], 'info' => ($label === 'More like these' ? '' : $label . ' · ') . ($parts[1] ?? ''), 'priority' => $prio[strtolower($parts[2] ?? '')] ?? 2];
+        }
+    }
+    $added = add_targets($user, $items);
+    $total = count($names) + $added;
+    $next = $from + TARGET_PER_REQUEST;
+    // The first seven groups always run; the "more like these" groups only until the list is long enough.
+    $done = $next >= count(TARGET_GROUPS) || ($next >= 7 && $total >= TARGET_GOAL) || $total >= 400;
+    return ['added' => $added, 'next' => $done ? null : $next, 'total' => $total];
+}
+
 function targets_summary(array $user): array
 {
     $st = db()->prepare('SELECT name, info, priority, last_checked, found, hires_here, roles_seen, chance, why FROM targets WHERE user_id = ? ORDER BY priority DESC, name ASC');
@@ -479,8 +578,7 @@ function board_jobs(string $type, string $slug, bool $withText = true): ?array
 function location_fits(string $loc, array $prefs): bool
 {
     foreach (array_merge($prefs['locations_preferred'], $prefs['locations_ok']) as $t) {
-        if ($t !== '' && stripos($loc, $t) !== false) return true;
-        if (stripos($t, 'gurugram') !== false && stripos($loc, 'gurgaon') !== false) return true;
+        foreach (city_names((string) $t) as $name) if (mb_stripos($loc, $name) !== false) return true;
     }
     $country = (string) ($prefs['country'] ?? '');
     return !empty($prefs['remote_ok']) && $country !== '' && stripos($loc, $country) !== false && stripos($loc, 'remote') !== false;
@@ -528,10 +626,11 @@ function suggest_watchlist(array $user): array
     $p = $user['prefs'];
     $where = implode(', ', array_merge($p['locations_preferred'], $p['locations_ok'])) ?: $p['country'];
     $raw = claude($user, 'watchlist', 'You find companies for a job seeker to watch. Use web search and report only companies whose careers-board address you saw in results.',
-        candidate_block($user) . "\n\nLocations: $where" . (!empty($p['remote_ok']) ? ", or fully remote in {$p['country']}" : '') . "\n\n"
+        candidate_block($user) . "\n\n" . roles_block($user) . "Locations: $where" . (!empty($p['remote_ok']) ? ", or fully remote in {$p['country']}" : '') . "\n\n"
         . "Find companies, including multinationals, that hire for the kind of roles this resume fits AND have offices in these locations or hire remotely in {$p['country']}, "
         . "AND publish their jobs on Greenhouse, Lever or Ashby. Their board addresses look like boards.greenhouse.io/SLUG, job-boards.greenhouse.io/SLUG, jobs.lever.co/SLUG or jobs.ashbyhq.com/SLUG. "
-        . "Search with queries such as \"boards.greenhouse.io Gurugram product manager\", \"jobs.lever.co India remote\", \"jobs.ashbyhq.com India\".\n\n"
+        . "Search with queries in forms such as \"boards.greenhouse.io <city> <role>\", \"jobs.lever.co <country> remote <role>\", \"jobs.ashbyhq.com <country> <role>\", "
+        . "with this candidate's own locations and role names.\n\n"
         . "Return up to 30 lines inside <companies></companies>, one per line, exactly as: type:SLUG Company name (type is greenhouse, lever or ashby; SLUG exactly as in the address).",
         6000, [['type' => 'web_search_20250305', 'name' => 'web_search', 'max_uses' => 6]]);
     $checked = [];

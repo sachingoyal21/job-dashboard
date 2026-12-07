@@ -38,6 +38,8 @@ function default_prefs(): array
         'exp_min' => 0, 'exp_max' => 40, 'reject_six_day' => false, 'min_match' => 50, 'best_match' => 70,
         'searches' => [], 'watchlist' => [], 'feed_minutes' => 10, 'search_minutes' => 20, 'web_search' => true,
         'max_age_days' => 5, 'max_age_days_web' => 10, 'naukri_searches' => [], 'naukri_pages' => 3, 'naukri_experience' => null,
+        // Job titles the user is looking for, and differently titled ones they are open to. Empty means "work it out from the resume".
+        'roles' => [], 'roles_adjacent' => [],
     ];
 }
 
@@ -112,7 +114,8 @@ function migrate(PDO $pdo): void
     $tail = $mysql ? ' DEFAULT CHARSET=utf8mb4' : '';
     $pdo->exec('CREATE TABLE IF NOT EXISTS meta (k VARCHAR(40) NOT NULL PRIMARY KEY, v TEXT)' . $tail);
     $ver = (int) $pdo->query("SELECT v FROM meta WHERE k = 'schema'")->fetchColumn();
-    if ($ver >= 7) return;
+    if ($ver >= 8) return;
+    if ($ver >= 7) { migrate_v8($pdo); return; }
     if ($ver >= 6) { migrate_v7($pdo); return; }
     if ($ver >= 5) { migrate_v6($pdo); return; }
     if ($ver >= 4) { migrate_v5($pdo); return; }
@@ -273,6 +276,23 @@ function migrate_v7(PDO $pdo): void
         AND (jd_detail IS NULL OR jd_detail <> 'thin') AND status IN ('new', 'to_apply')");
     $pdo->exec("DELETE FROM meta WHERE k = 'schema'");
     $pdo->exec("INSERT INTO meta (k, v) VALUES ('schema', '7')");
+    migrate_v8($pdo);
+}
+
+/**
+ * First-time setup. `onboarded_at` is empty until a user finishes the setup screens; people who were already
+ * using the dashboard are marked as done so they are never sent through it. `ext_seen_at` is the last time
+ * that user's extension contacted the dashboard.
+ */
+function migrate_v8(PDO $pdo): void
+{
+    foreach (['onboarded_at DATETIME', 'ext_seen_at DATETIME'] as $col) {
+        try { $pdo->exec('ALTER TABLE users ADD COLUMN ' . $col); } catch (Throwable $e) { /* already there */ }
+    }
+    $pdo->prepare("UPDATE users SET onboarded_at = ? WHERE onboarded_at IS NULL AND status = 'active' AND (is_admin = 1 OR (resume_text IS NOT NULL AND resume_text <> ''))")
+        ->execute([now()]);
+    $pdo->exec("DELETE FROM meta WHERE k = 'schema'");
+    $pdo->exec("INSERT INTO meta (k, v) VALUES ('schema', '8')");
 }
 
 // ---------- HTTP helpers ----------
@@ -329,6 +349,10 @@ function current_user(): ?array
     $token = (string) ($_SERVER['HTTP_X_API_TOKEN'] ?? '');
     if ($token !== '') {
         $u = user_by('api_token', $token);
+        // Remember that this person's extension is connected (at most one write every ten minutes).
+        if ($u && $u['status'] === 'active' && (empty($u['ext_seen_at']) || time() - (int) strtotime($u['ext_seen_at'] . ' UTC') > 600)) {
+            try { db()->prepare('UPDATE users SET ext_seen_at = ? WHERE id = ?')->execute([now(), $u['id']]); } catch (Throwable $e) { /* not worth failing a request */ }
+        }
     } else {
         start_session();
         if (!empty($_SESSION['uid'])) {
@@ -355,6 +379,21 @@ function require_admin(): array
     $u = require_user();
     if (empty($u['is_admin'])) json_out(['error' => 'Admins only'], 403);
     return $u;
+}
+
+/**
+ * A city and the other names it goes by, lower case, so "Gurgaon" matches a user who wrote "Gurugram".
+ */
+function city_names(string $city): array
+{
+    $c = mb_strtolower(trim($city));
+    if ($c === '') return [];
+    foreach ([['gurugram', 'gurgaon'], ['bengaluru', 'bangalore'], ['mumbai', 'bombay'], ['chennai', 'madras'], ['kolkata', 'calcutta'], ['pune', 'poona'],
+        ['kochi', 'cochin'], ['mysuru', 'mysore'], ['vadodara', 'baroda'], ['thiruvananthapuram', 'trivandrum'], ['puducherry', 'pondicherry'],
+        ['new york', 'nyc'], ['ho chi minh city', 'saigon']] as $group) {
+        foreach ($group as $name) if (str_contains($c, $name)) return array_values(array_unique(array_merge([$c], $group)));
+    }
+    return [$c];
 }
 
 function arr($v): array
