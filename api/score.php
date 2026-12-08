@@ -12,7 +12,11 @@ if (!ai_ready()) json_out(['error' => 'The AI key is not set on the server yet.'
 if (!empty(body()['retry'])) {
     db()->prepare('UPDATE jobs2 SET ai_done = 0, ai_tries = 0 WHERE ai_done = -1 AND user_id = ?')->execute([$user['id']]);
 }
-if (over_cap($user)) json_out(['scored' => 0, 'remaining' => pending_count($user['id']), 'error' => 'Your monthly AI limit is used up. It resets on the 1st.']);
-@set_time_limit(180);
+if (over_cap($user)) json_out(['scored' => 0, 'graded' => 0, 'remaining' => pending_count($user['id']), 'depth_remaining' => depth_count($user['id']), 'error' => 'Your monthly AI limit is used up. It resets on the 1st.']);
+@set_time_limit(240);
 session_write_close();
-json_out(score_pending($user['id'], 15));
+// First pass on new posts; once none are waiting, the depth check on the jobs that came through it.
+$r = score_pending($user['id'], 15);
+$d = ['graded' => 0, 'remaining' => depth_count($user['id']), 'error' => null];
+if (!$r['scored'] && !$r['error'] && $d['remaining']) $d = depth_pending($user['id'], 6);
+json_out(['scored' => $r['scored'], 'graded' => $d['graded'], 'remaining' => $r['remaining'], 'depth_remaining' => $d['remaining'], 'error' => $r['error'] ?: $d['error']]);

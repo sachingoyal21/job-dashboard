@@ -7,7 +7,7 @@ $pdo = db();
 $prefs = $user['prefs'];
 
 $st = $pdo->prepare('SELECT source, captured_at, posted_ago, ai_done, is_job, tag, status, reasons, gaps, company, role, apply_methods, match_score,
-    location_class, work_mode, applied_at, updated_at FROM jobs2 WHERE user_id = ? AND dup_of IS NULL');
+    location_class, work_mode, applied_at, updated_at, depth_score FROM jobs2 WHERE user_id = ? AND dup_of IS NULL');
 $st->execute([$user['id']]);
 $rows = $st->fetchAll();
 
@@ -19,17 +19,15 @@ $bySource = [];
 $days = [];
 for ($i = 13; $i >= 0; $i--) $days[gmdate('Y-m-d', time() + 19800 - $i * 86400)] = ['collected' => 0, 'fit' => 0]; // dates in India time
 $reject = ['Not a job opening' => 0, 'Location outside your list' => 0, 'Asks for more experience' => 0, 'Asks for less experience' => 0,
-    '6-day work week' => 0, 'Match below your bar' => 0, 'Different kind of role' => 0, 'Opening already closed' => 0, 'Other' => 0];
+    '6-day work week' => 0, 'Score below your bar' => 0, 'Different kind of role' => 0, 'Opening already closed' => 0, 'Other' => 0];
 $open = ['best_fit' => 0, 'close_fit' => 0, 'maybe_fit' => 0];
 $apply = ['email' => 0, 'link' => 0, 'dm' => 0, 'unclear' => 0];
 $companies = [];
-$gapWords = [];
 $expiring = 0;
 $hiddenOld = 0;
 $status = [];
 $followUp = 0;
 $scores = [];
-$stop = array_flip(explode(' ', 'the a an of in on for to and or with no not is are as at by from experience years year specific stated required requirement requirements role roles level lacks lack limited direct prior background candidate job work working more than less given unclear listed only may be shown product domain seniority responsibilities ownership post management range stated details detail visible employer named application method evidence evidenced clear explicit junior senior partly few gives asked asks holds degree unknown large heavy deep depth hands-on scale team teams based role-specific exposure knowledge skills skill none any some has have its this that who what per over under into out also but such via like new one two beyond below above within around tech services client clients'));
 
 foreach ($rows as $r) {
     $src = $r['source'] ?: 'feed';
@@ -49,8 +47,8 @@ foreach ($rows as $r) {
         elseif (str_contains($reasons, 'above your')) $reject['Asks for more experience']++;
         elseif (str_contains($reasons, 'below your') && str_contains($reasons, 'minimum')) $reject['Asks for less experience']++;
         elseif (str_contains($reasons, '6-day')) $reject['6-day work week']++;
-        elseif (str_contains($reasons, '✗ different kind of role')) $reject['Different kind of role']++;
-        elseif (str_contains($reasons, '✗ match')) $reject['Match below your bar']++;
+        elseif (str_contains($reasons, '✗ different kind of role') || str_contains($reasons, '✗ title')) $reject['Different kind of role']++;
+        elseif (str_contains($reasons, '✗ match') || str_contains($reasons, '✗ depth')) $reject['Score below your bar']++;
         elseif (str_contains($reasons, 'looks closed')) $reject['Opening already closed']++;
         else $reject['Other']++;
     }
@@ -59,7 +57,7 @@ foreach ($rows as $r) {
         $funnel['fit']++;
         $bySource[$src]['fit']++;
         if (isset($days[$day])) $days[$day]['fit']++;
-        if ($r['match_score'] !== null) $scores[] = (int) $r['match_score'];
+        if (($r['depth_score'] ?? $r['match_score']) !== null) $scores[] = (int) ($r['depth_score'] ?? $r['match_score']);
     }
     if ($wasSent) {
         $funnel['applied']++;
@@ -81,20 +79,89 @@ foreach ($rows as $r) {
     if (trim((string) $r['company']) !== '') $companies[trim($r['company'])] = ($companies[trim($r['company'])] ?? 0) + 1;
     $maxAge = max_age_for($prefs, $r['source']);
     if ($maxAge > 0 && $r['status'] === 'new' && time() - published_ts($r['posted_ago'], $r['captured_at']) > ($maxAge - 1) * 86400) $expiring++;
-    foreach (arr($r['gaps']) as $g) {
-        $seen = [];
-        foreach (preg_split('~[^a-z0-9+#/.]+~', strtolower((string) $g)) as $w) {
-            $w = trim($w, '.');
-            if (strlen($w) < 3 || isset($stop[$w]) || isset($seen[$w]) || is_numeric($w)) continue;
-            $seen[$w] = 1;
-            $gapWords[$w] = ($gapWords[$w] ?? 0) + 1;
-        }
-    }
 }
 
 arsort($companies);
-arsort($gapWords);
-$gapWords = array_filter($gapWords, fn($n) => $n >= 2);
+
+// ---------- Depth: what each resume shows, names only, or lacks, counted over every graded job ----------
+$resumes = resumes_of($user['id']);
+$dj = $pdo->prepare('SELECT id, depth_reqs, depth_scores, apply_resume, applied_resume, status FROM jobs2 WHERE user_id = ? AND dup_of IS NULL AND (depth_state = 1 OR applied_resume IS NOT NULL OR status IN (\'applied\', \'followed_up\', \'interview\', \'offer\', \'rejected\'))');
+$dj->execute([$user['id']]);
+$graded = [];
+$appliedBy = [];
+$either = 0;
+foreach ($dj->fetchAll() as $j) {
+    if (in_array($j['status'], $sent, true)) {
+        $k = $j['applied_resume'] ?: '';
+        $appliedBy[$k] ??= ['sent' => 0, 'interview' => 0, 'offer' => 0, 'rejected' => 0, 'waiting' => 0];
+        $appliedBy[$k]['sent']++;
+        $appliedBy[$k][['interview' => 'interview', 'offer' => 'offer', 'rejected' => 'rejected'][$j['status']] ?? 'waiting']++;
+    }
+    $reqs = json_decode((string) $j['depth_reqs'], true)['reqs'] ?? null;
+    if (!is_array($reqs) || !$reqs || $j['apply_resume'] === null) continue;
+    $graded[$j['id']] = ['reqs' => $reqs, 'best' => $j['apply_resume']];
+    $ds = array_column((array) json_decode((string) $j['depth_scores'], true), 'd');
+    rsort($ds);
+    if (count($ds) > 1 && $ds[0] - $ds[1] <= 5) $either++;
+}
+$dr = $pdo->prepare('SELECT job_id, resume_id, resume_version, depth_score, kw_score, grades FROM depth_grades WHERE user_id = ? ORDER BY resume_version DESC');
+$dr->execute([$user['id']]);
+$byResume = [];   // resume id => job id => rows, newest version first
+foreach ($dr->fetchAll() as $row) if (isset($graded[$row['job_id']])) $byResume[$row['resume_id']][$row['job_id']][] = $row;
+$rank = ['S' => 0, 'N' => 1, 'X' => 2];
+$depthOut = [];
+foreach ($resumes as $res) {
+    $jobsOf = $byResume[$res['id']] ?? [];
+    $sumD = 0; $sumK = 0; $nK = 0; $bestFor = 0;
+    $cats = ['N' => [], 'X' => []];
+    $versions = [];
+    foreach ($jobsOf as $jobId => $rows) {
+        $now = $rows[0];
+        $sumD += (int) $now['depth_score'];
+        if ($now['kw_score'] !== null) { $sumK += (int) $now['kw_score']; $nK++; }
+        if ($graded[$jobId]['best'] === $res['id']) $bestFor++;
+        foreach ($rows as $row) $versions[(int) $row['resume_version']][$jobId] = (int) $row['depth_score'];
+        // Each category counts once per job, at its worst grade there.
+        $worst = [];
+        foreach ((array) json_decode((string) $now['grades'], true) as $i => $g) {
+            $q = $graded[$jobId]['reqs'][$i] ?? null;
+            $letter = $g[0] ?? '';
+            if (!$q || !isset($rank[$letter])) continue;
+            $c = $q['cat'];
+            if (!isset($worst[$c]) || $rank[$letter] > $rank[$worst[$c][0]]) $worst[$c] = [$letter, !empty($q['must']), $q['type'] ?? 'other'];
+            elseif ($letter === $worst[$c][0] && !empty($q['must'])) $worst[$c][1] = true;
+        }
+        foreach ($worst as $c => [$letter, $must, $type]) {
+            if ($letter === 'S') continue;
+            $cats[$letter][$c] ??= ['cat' => $c, 'type' => $type, 'jobs' => 0, 'must' => 0];
+            $cats[$letter][$c]['jobs']++;
+            if ($must) $cats[$letter][$c]['must']++;
+        }
+    }
+    foreach ($cats as &$list) {
+        usort($list, fn($a, $b) => [$b['must'], $b['jobs']] <=> [$a['must'], $a['jobs']]);
+        $list = array_slice($list, 0, 10);
+    }
+    unset($list);
+    // Before and after: the same jobs graded with the last two versions of this resume.
+    krsort($versions);
+    $change = null;
+    $vs = array_keys($versions);
+    if (count($vs) > 1) {
+        $both = array_intersect_key($versions[$vs[0]], $versions[$vs[1]]);
+        if (count($both) >= 3) $change = ['from' => $vs[1], 'to' => $vs[0], 'jobs' => count($both),
+            'before' => (int) round(array_sum(array_intersect_key($versions[$vs[1]], $both)) / count($both)), 'after' => (int) round(array_sum($both) / count($both))];
+    }
+    $n = count($jobsOf);
+    $depthOut[] = ['id' => $res['id'], 'name' => $res['name'], 'version' => (int) $res['version'], 'is_main' => (int) $res['is_main'], 'jobs' => $n, 'best_for' => $bestFor,
+        'avg_depth' => $n ? (int) round($sumD / $n) : null, 'avg_kw' => $nK ? (int) round($sumK / $nK) : null,
+        'named' => $cats['N'], 'nothing' => $cats['X'], 'change' => $change, 'applied' => $appliedBy[$res['id']] ?? null];
+}
+$appliedOther = ['sent' => 0, 'interview' => 0, 'offer' => 0, 'rejected' => 0, 'waiting' => 0];
+foreach ($appliedBy as $rid => $a) {
+    if ($rid !== '' && in_array($rid, array_column($resumes, 'id'), true)) continue;
+    foreach ($a as $k => $v) $appliedOther[$k] += $v;
+}
 
 $u = $pdo->prepare('SELECT kind, COUNT(*) AS calls, COALESCE(SUM(cost), 0) AS cost FROM usage_log WHERE user_id = ? AND at >= ? GROUP BY kind ORDER BY cost DESC');
 $u->execute([$user['id'], gmdate('Y-m-01 00:00:00')]);
@@ -112,7 +179,8 @@ foreach ($t['rows'] as $row) {
 sort($scores);
 json_out([
     'funnel' => $funnel, 'by_source' => $bySource, 'days' => $days, 'reject' => array_filter($reject), 'open' => $open, 'apply' => $apply,
-    'companies' => array_slice($companies, 0, 8, true), 'gaps' => array_slice($gapWords, 0, 12, true),
+    'companies' => array_slice($companies, 0, 8, true),
+    'depth' => ['resumes' => $depthOut, 'graded' => count($graded), 'either' => $either, 'waiting' => depth_count($user['id']), 'applied_other' => $appliedOther, 'recheck' => count(recheck_ids($user))],
     'expiring' => $expiring, 'hidden_old' => $hiddenOld, 'max_age_days' => (float) ($prefs['max_age_days'] ?? 5), 'max_age_days_web' => max_age_for($prefs, 'web'), 'last_web' => runs_status($user)['last_web'], 'status' => $status, 'follow_up' => $followUp,
     'median_score' => $scores ? $scores[intdiv(count($scores), 2)] : null,
     'usage' => $usage, 'month_cost' => $month, 'cap_usd' => $user['cap_usd'] === null ? null : (float) $user['cap_usd'],

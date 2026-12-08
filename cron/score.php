@@ -13,3 +13,12 @@ while (time() - $start < 240) {
     if ($r['scored'] === 0) break;
 }
 echo "Scored $total posts, " . pending_count() . " waiting\n";
+// Then the depth check on jobs that came through the first pass, in the time left.
+$graded = 0;
+while (time() - $start < 240) {
+    $r = depth_pending(null, 6);
+    $graded += $r['graded'];
+    if (!empty($r['error'])) { echo 'Error: ' . $r['error'] . "\n"; break; }
+    if ($r['graded'] === 0) break;
+}
+echo "Depth-checked $graded jobs, " . depth_count() . " waiting\n";

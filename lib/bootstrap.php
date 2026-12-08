@@ -114,7 +114,8 @@ function migrate(PDO $pdo): void
     $tail = $mysql ? ' DEFAULT CHARSET=utf8mb4' : '';
     $pdo->exec('CREATE TABLE IF NOT EXISTS meta (k VARCHAR(40) NOT NULL PRIMARY KEY, v TEXT)' . $tail);
     $ver = (int) $pdo->query("SELECT v FROM meta WHERE k = 'schema'")->fetchColumn();
-    if ($ver >= 8) return;
+    if ($ver >= 9) return;
+    if ($ver >= 8) { migrate_v9($pdo); return; }
     if ($ver >= 7) { migrate_v8($pdo); return; }
     if ($ver >= 6) { migrate_v7($pdo); return; }
     if ($ver >= 5) { migrate_v6($pdo); return; }
@@ -293,6 +294,44 @@ function migrate_v8(PDO $pdo): void
         ->execute([now()]);
     $pdo->exec("DELETE FROM meta WHERE k = 'schema'");
     $pdo->exec("INSERT INTO meta (k, v) VALUES ('schema', '8')");
+    migrate_v9($pdo);
+}
+
+/**
+ * Depth matching. A user keeps up to three named resumes (one is the main one, a copy of users.resume_text).
+ * Each real job gets its requirements listed once (jobs2.depth_reqs) and graded against every resume (table depth_grades,
+ * one row per job, resume and resume version, so scores before and after a resume change can be compared).
+ * Jobs matched before this version are not queued here: nothing is spent until the user asks for a re-check.
+ */
+function migrate_v9(PDO $pdo): void
+{
+    $tail = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql' ? ' DEFAULT CHARSET=utf8mb4' : '';
+    $pdo->exec('CREATE TABLE IF NOT EXISTS resumes (
+        id VARCHAR(32) NOT NULL PRIMARY KEY, user_id VARCHAR(32) NOT NULL, name VARCHAR(80) NOT NULL, body TEXT,
+        version INT NOT NULL DEFAULT 1, is_main INT NOT NULL DEFAULT 0, created_at DATETIME, updated_at DATETIME
+    )' . $tail);
+    $pdo->exec('CREATE TABLE IF NOT EXISTS depth_grades (
+        id VARCHAR(40) NOT NULL PRIMARY KEY, job_id VARCHAR(40) NOT NULL, user_id VARCHAR(32) NOT NULL, resume_id VARCHAR(32) NOT NULL,
+        resume_version INT NOT NULL DEFAULT 1, depth_score INT, kw_score INT, grades TEXT, missing_kw TEXT, graded_at DATETIME
+    )' . $tail);
+    foreach (['CREATE INDEX resumes_user ON resumes (user_id)', 'CREATE INDEX depth_job ON depth_grades (job_id)', 'CREATE INDEX depth_user ON depth_grades (user_id, resume_id)'] as $sql) {
+        try { $pdo->exec($sql); } catch (Throwable $e) { /* already there */ }
+    }
+    // depth_state: NULL never queued, 0 waiting, 2 being graded, 1 graded, 3 not graded (a hard rule rejects the job), -1 failed three times.
+    foreach (['depth_state INT', 'depth_tries INT NOT NULL DEFAULT 0', 'depth_claimed DATETIME', 'depth_reqs TEXT', 'depth_score INT', 'kw_score INT',
+        'depth_scores TEXT', 'apply_resume VARCHAR(32)', 'applied_resume VARCHAR(32)', 'depth_at DATETIME', 'role_fit VARCHAR(12)'] as $col) {
+        try { $pdo->exec('ALTER TABLE jobs2 ADD COLUMN ' . $col); } catch (Throwable $e) { /* already there */ }
+    }
+    try { $pdo->exec('CREATE INDEX jobs2_depth ON jobs2 (user_id, depth_state)'); } catch (Throwable $e) { /* already there */ }
+    // Everyone's present resume becomes their main resume.
+    $has = $pdo->prepare('SELECT 1 FROM resumes WHERE user_id = ? LIMIT 1');
+    $ins = $pdo->prepare('INSERT INTO resumes (id, user_id, name, body, version, is_main, created_at, updated_at) VALUES (?,?,?,?,1,1,?,?)');
+    foreach ($pdo->query("SELECT id, resume_text FROM users WHERE resume_text IS NOT NULL AND resume_text <> ''")->fetchAll() as $u) {
+        $has->execute([$u['id']]);
+        if (!$has->fetchColumn()) $ins->execute([uid(), $u['id'], 'Main resume', $u['resume_text'], now(), now()]);
+    }
+    $pdo->exec("DELETE FROM meta WHERE k = 'schema'");
+    $pdo->exec("INSERT INTO meta (k, v) VALUES ('schema', '9')");
 }
 
 // ---------- HTTP helpers ----------

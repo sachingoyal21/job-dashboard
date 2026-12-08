@@ -37,7 +37,7 @@ $setup = $me && (empty($me['onboarded_at']) || isset($_GET['setup']));
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <title>Job dashboard</title>
-<link rel="stylesheet" href="assets/app.css?v=10">
+<link rel="stylesheet" href="assets/app.css?v=11">
 </head>
 <?php if (!$me): ?>
 <body class="auth">
@@ -62,7 +62,7 @@ $setup = $me && (empty($me['onboarded_at']) || isset($_GET['setup']));
 </header>
 <main id="setup" data-rerun="<?= empty($me['onboarded_at']) ? '0' : '1' ?>"><p class="muted">Loading…</p></main>
 <div id="toast" role="status"></div>
-<script src="assets/app.js?v=16"></script>
+<script src="assets/app.js?v=17"></script>
 <script src="assets/onboard.js?v=1"></script>
 </body>
 <?php else: ?>
@@ -147,7 +147,7 @@ $setup = $me && (empty($me['onboarded_at']) || isset($_GET['setup']));
   </div>
 </dialog>
 <div id="toast" role="status"></div>
-<script src="assets/app.js?v=16"></script>
+<script src="assets/app.js?v=17"></script>
 </body>
 <?php endif; ?>
 </html>

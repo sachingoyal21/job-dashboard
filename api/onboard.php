@@ -74,6 +74,7 @@ try {
         $squash = fn($t) => preg_replace('/\s+/', ' ', trim((string) $t));
         $changed = $squash($text) !== $squash($user['resume_text']);
         $user = setup_save($user, ['resume_text' => $text], $changed ? ['read' => null] : []);
+        sync_main_resume($user['id'], $text);
         if ($changed) reset_for_new_resume($user['id']);
         json_out(setup_state($user) + ['resume_changed' => $changed]);
     }

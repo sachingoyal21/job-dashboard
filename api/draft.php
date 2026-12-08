@@ -1,5 +1,5 @@
 <?php
-// Writes an email or DM draft, or tailored resume points, for one job.
+// Writes an email or DM draft or tailored resume points for one job, or runs its depth check now.
 declare(strict_types=1);
 require_once __DIR__ . '/../lib/ai.php';
 $user = require_user();
@@ -18,10 +18,26 @@ if (trim((string) $user['resume_text']) === '') json_out(['error' => 'Add your r
 session_write_close();
 try {
     if ($type === 'fit') {
-        $fit = fit_check($user, $job);
-        db()->prepare('UPDATE jobs2 SET fit_check = ?, updated_at = ? WHERE id = ?')->execute([$fit, now(), $job['id']]);
-        json_out(['fit' => $fit]);
+        // The depth check for this one job, now: every requirement graded against every resume.
+        if (empty($job['is_job']) || (int) $job['ai_done'] !== 1) json_out(['error' => 'This post has not been read as a job yet.'], 400);
+        if (over_cap($user)) throw new CapReached('Your monthly AI limit is used up. It resets on the 1st.');
+        // With every resume already graded as it is now, "check again" means a fresh look: the requirements are listed anew.
+        $all = resumes_of($user['id']);
+        $rows = depth_rows($job['id'], $all);
+        $current = array_filter($all, fn($r) => isset($rows[$r['id']]) && (int) $rows[$r['id']]['resume_version'] === (int) $r['version']);
+        $fresh = (int) ($job['depth_state'] ?? 0) === 1 && count($current) === count($all);
+        db()->prepare('UPDATE jobs2 SET depth_state = 0, depth_tries = 0' . ($fresh ? ', depth_reqs = NULL' : '') . ' WHERE id = ?')->execute([$job['id']]);
+        $r = depth_pending($user['id'], 1, $job['id']);
+        $st->execute([$job['id'], $user['id']]);
+        $job = $st->fetch();
+        $view = depth_view($job, resumes_of($user['id']));
+        if (!$view) json_out(['error' => $r['error'] ?: ((int) $job['depth_state'] === 3 ? 'The post states nothing that can be graded.' : 'The AI reply could not be read. Try again.')], 502);
+        json_out(['depth' => $view, 'job' => ['tag' => $job['tag'], 'reasons' => arr($job['reasons']), 'depth_state' => (int) $job['depth_state'],
+            'depth_score' => $job['depth_score'] === null ? null : (int) $job['depth_score'], 'kw_score' => $job['kw_score'] === null ? null : (int) $job['kw_score'],
+            'depth_scores' => (object) ((array) json_decode((string) $job['depth_scores'], true)), 'apply_resume' => $job['apply_resume']]]);
     }
+    // Drafts and tailored points speak from the resume this job is best answered with.
+    $user = with_resume($user, $job['apply_resume'] ?? null);
     if ($type === 'points') {
         $points = tailor_points($user, $job);
         db()->prepare('UPDATE jobs2 SET resume_points = ?, updated_at = ? WHERE id = ?')->execute([$points, now(), $job['id']]);

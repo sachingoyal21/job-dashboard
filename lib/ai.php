@@ -2,6 +2,7 @@
 declare(strict_types=1);
 require_once __DIR__ . '/bootstrap.php';
 require_once __DIR__ . '/rules.php';
+require_once __DIR__ . '/depth.php';
 
 const PRICES = ['claude-sonnet-5-5' => [2.0, 10.0], 'claude-haiku-5-5' => [0.1, 0.5], 'claude-opus-5-5' => [4.0, 20.0], 'claude-fable-5-2' => [8.0, 40.0]];
 const SEARCH_PRICE = 0.01; // USD per web search
@@ -41,13 +42,17 @@ function over_cap(array $user): bool
 function log_usage(string $userId, string $kind, array $data): void
 {
     $u = $data['usage'] ?? [];
-    $in = (int) ($u['input_tokens'] ?? 0) + (int) ($u['cache_creation_input_tokens'] ?? 0) + (int) ($u['cache_read_input_tokens'] ?? 0);
+    // Cached prompt text is billed apart: writing it costs a quarter more than plain input, reading it back a tenth.
+    $plain = (int) ($u['input_tokens'] ?? 0);
+    $cacheWrite = (int) ($u['cache_creation_input_tokens'] ?? 0);
+    $cacheRead = (int) ($u['cache_read_input_tokens'] ?? 0);
+    $in = $plain + $cacheWrite + $cacheRead;
     $out = (int) ($u['output_tokens'] ?? 0);
     $searches = (int) ($u['server_tool_use']['web_search_requests'] ?? 0);
     $model = (string) ($data['model'] ?? ai_model());
     $price = PRICES[ai_model()] ?? [2.0, 10.0];
     foreach (PRICES as $name => $p) if (strpos($model, $name) === 0) $price = $p;
-    $cost = $in / 1e6 * $price[0] + $out / 1e6 * $price[1] + $searches * SEARCH_PRICE;
+    $cost = ($plain + 1.25 * $cacheWrite + 0.1 * $cacheRead) / 1e6 * $price[0] + $out / 1e6 * $price[1] + $searches * SEARCH_PRICE;
     db()->prepare('INSERT INTO usage_log (id, user_id, at, kind, model, tokens_in, tokens_out, searches, cost) VALUES (?,?,?,?,?,?,?,?,?)')
         ->execute([uid(), $userId, now(), $kind, cut($model, 60), $in, $out, $searches, $cost]);
 }
@@ -66,7 +71,8 @@ function ai_handle(array $payload, int $timeout = 150)
     return $ch;
 }
 
-function ai_payload(string $system, $messages, int $maxTokens, ?array $tools = null, ?string $model = null): array
+/** $system is plain text, or a list of text blocks when part of it is to be cached. */
+function ai_payload($system, $messages, int $maxTokens, ?array $tools = null, ?string $model = null): array
 {
     $p = ['model' => $model ?: ai_model(), 'max_tokens' => $maxTokens, 'system' => $system,
         'messages' => is_string($messages) ? [['role' => 'user', 'content' => $messages]] : $messages];
@@ -194,14 +200,14 @@ function roles_block(array $user): string
     return "ROLES THE CANDIDATE IS LOOKING FOR\n" . ($own !== '' ? "Main roles: $own\n" : '') . ($adj !== '' ? "Also open to: $adj\n" : '');
 }
 
-/** A new resume changes everything built from the old one: open jobs are re-read and drafts that quote the old resume are dropped. */
+/**
+ * A changed main resume: drafts and tailored points that quote the old one are dropped. Nothing is re-read or re-graded here;
+ * that costs money, so it waits for the user to press "Re-check open jobs".
+ */
 function reset_for_new_resume(string $userId): void
 {
-    $pdo = db();
-    $pdo->prepare("UPDATE jobs2 SET draft_subject = NULL, draft_body = NULL, dm_body = NULL, resume_points = NULL, company_note = NULL
+    db()->prepare("UPDATE jobs2 SET draft_subject = NULL, draft_body = NULL, dm_body = NULL, resume_points = NULL, company_note = NULL
         WHERE user_id = ? AND status IN ('new', 'to_apply')")->execute([$userId]);
-    $pdo->prepare("UPDATE jobs2 SET ai_done = 0, ai_tries = 0 WHERE user_id = ? AND ai_done = 1 AND is_job = 1 AND status IN ('new', 'to_apply') AND captured_at >= ?")
-        ->execute([$userId, gmdate('Y-m-d H:i:s', time() - 45 * 86400)]);
 }
 
 // ---------- Scoring ----------
@@ -289,19 +295,31 @@ function save_score(array $row, array $o, array $prefs): void
     if (in_array('link', $methods, true) && !$applyLink) $methods = array_values(array_diff($methods, ['link']));
     // A reply that leaves is_job out still describes a job unless it says otherwise.
     if (!array_key_exists('is_job', $o)) $o['is_job'] = trim((string) ($o['role'] ?? '')) !== '' && stripos((string) $o['role'], 'not a job') === false;
-    [$tag, $reasons] = tag_job($o, $prefs);
+    [$tag, $reasons, $hard] = tag_job($o, $prefs);
+    // The depth check follows for real jobs of the candidate's kind that a resume could still win and that are recent enough to be shown.
+    // One already graded keeps its grades (they do not depend on this first pass); the rest wait in the queue.
+    $graded = isset($row['depth_state']) && (int) $row['depth_state'] === 1;
+    $shown = ($row['status'] ?? 'new') !== 'new' || !too_old($row['posted_ago'] ?? null, $row['captured_at'] ?? null, $prefs, $row['source'] ?? '');
+    $otherRole = $tag === 'not_fit' && ($o['role_fit'] ?? '') === 'different'; // a different kind of work: see job_other_role()
+    $depthState = empty($o['is_job']) || $hard || $otherRole ? 3 : ($graded ? 1 : ($shown ? 0 : null));
+    $roleFit = in_array($o['role_fit'] ?? '', ['same', 'adjacent', 'different'], true) ? $o['role_fit'] : null;
     $num = fn($v) => is_numeric($v) ? (float) $v : null;
     $list = fn($v) => json_encode(array_slice(array_map(fn($s) => cut((string) $s, 160), array_filter((array) $v, 'is_string')), 0, 3), JSON_UNESCAPED_UNICODE);
     db()->prepare('UPDATE jobs2 SET ai_done = 1, is_job = ?, role = ?, company = ?, exp_min = ?, exp_max = ?, location_text = ?, location_class = ?,
         work_mode = ?, working_days = ?, apply_methods = ?, apply_email = ?, apply_link = ?, match_score = ?, strengths = ?, gaps = ?, jd_detail = ?,
-        summary = ?, tag = ?, reasons = ?, updated_at = ? WHERE id = ?')->execute([
+        summary = ?, tag = ?, reasons = ?, role_fit = ?, depth_state = ?, depth_tries = 0, updated_at = ? WHERE id = ?')->execute([
         empty($o['is_job']) ? 0 : 1, cut((string) ($o['role'] ?? ''), 250), cut((string) ($o['company'] ?? ''), 250),
         $num($o['exp_min'] ?? null), $num($o['exp_max'] ?? null), cut((string) ($o['location_text'] ?? ''), 250),
         cut((string) ($o['location_class'] ?? 'unknown'), 20), cut((string) ($o['work_mode'] ?? 'unknown'), 20), cut((string) ($o['working_days'] ?? 'unknown'), 10),
         json_encode($methods), $applyEmail, $applyLink, is_numeric($o['match_score'] ?? null) ? max(0, min(100, (int) $o['match_score'])) : null,
         $list($o['strengths'] ?? []), $list($o['gaps'] ?? []), ($o['jd_detail'] ?? 'full') === 'thin' ? 'thin' : 'full',
-        cut((string) ($o['summary'] ?? ''), 500), $tag, json_encode($reasons, JSON_UNESCAPED_UNICODE), now(), $row['id'],
+        cut((string) ($o['summary'] ?? ''), 500), $tag, json_encode($reasons, JSON_UNESCAPED_UNICODE), $roleFit, $depthState, now(), $row['id'],
     ]);
+    if ($depthState === 1) { // tag it again from the stored grades, at no AI cost
+        $st = db()->prepare('SELECT * FROM jobs2 WHERE id = ?');
+        $st->execute([$row['id']]);
+        if (($job = $st->fetch()) && ($who = user_by('id', $row['user_id']))) depth_summarise($job, $who, resumes_of($row['user_id']));
+    }
     // The same opening posted by someone else (or found on another source): keep one, hide this copy.
     $company = mb_strtolower(trim((string) ($o['company'] ?? '')));
     $role = mb_strtolower(trim((string) ($o['role'] ?? '')));
@@ -577,26 +595,6 @@ function tailor_points(array $user, array $job): string
     $points = tag_of($raw, 'points');
     if ($points === '') throw new RuntimeException('The AI returned nothing. Try again.');
     return no_dashes($points);
-}
-
-/** A requirement-by-requirement check of the resume against one job's description. */
-function fit_check(array $user, array $job): string
-{
-    $system = "You check one candidate's resume against one job description, requirement by requirement, for the candidate's own use. "
-        . "Be exact and plain. Use only what the resume and the job text say; never assume experience that is not written. "
-        . "Do not flatter: a requirement the resume does not show is a gap.\n\n" . candidate_block($user);
-    $ask = "JOB TEXT:\n" . cut($job['post_text'], 9000) . "\n\nRole: {$job['role']}\nCompany: {$job['company']}\n\n"
-        . "Return exactly this, inside <fit></fit>, as plain text with no markdown:\n"
-        . "Verdict: Strong fit, Possible fit or Weak fit, then one sentence saying why.\n"
-        . "Based on: \"the full job description\" or \"a short summary only\" (say which the job text is).\n\n"
-        . "Requirements\nOne line per requirement the job states (up to 10, most important first). Start each line with \"Met:\", \"Partly:\" or \"Missing:\", "
-        . "then the requirement in the job's words, then \" - \" and the resume evidence in under 18 words, or what is absent.\n\n"
-        . "Stress in your application\nTwo lines: the resume facts that answer this job's biggest needs.\n\n"
-        . "Be ready for\nOne line: the gap an interviewer is most likely to raise and an honest way to address it.";
-    $raw = claude($user, 'tailor', $system, $ask, 6000);
-    $fit = tag_of($raw, 'fit');
-    if ($fit === '') throw new RuntimeException('The AI returned nothing. Try again.');
-    return no_dashes($fit);
 }
 
 /** Builds the profile summary and suggested LinkedIn searches from a resume. */

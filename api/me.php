@@ -9,6 +9,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') exit;
 $user = require_user();
 $pdo = db();
 
+/** How many open jobs a re-check would grade, and roughly what it costs. The extension does not need it. */
+function recheck_plan(array $u): ?array
+{
+    if (($_SERVER['HTTP_X_API_TOKEN'] ?? '') !== '') return null;
+    $n = count(recheck_ids($u));
+    $each = depth_cost($u['id']);
+    // What "Save and re-read open jobs" would send back through the first pass, and roughly what one such read costs.
+    $st = db()->prepare("SELECT COUNT(*) FROM jobs2 WHERE user_id = ? AND ai_done = 1 AND is_job = 1 AND status = 'new'");
+    $st->execute([$u['id']]);
+    $sc = db()->prepare("SELECT AVG(cost) FROM (SELECT cost FROM usage_log WHERE user_id = ? AND kind = 'score' ORDER BY at DESC LIMIT 40) t");
+    $sc->execute([$u['id']]);
+    $read = ((float) $sc->fetchColumn() ?: 0.03) / 5; // a first-pass call reads five posts
+    return ['jobs' => $n, 'cost' => round($n * $each, 2), 'each' => round($each, 3), 'waiting' => depth_count($u['id']),
+        'reread_jobs' => (int) $st->fetchColumn(), 'reread_each' => round($read, 4)];
+}
+
 function me_out(array $u): void
 {
     $accepted = !empty($u['risk_accepted_at']);
@@ -21,6 +37,8 @@ function me_out(array $u): void
         'month_cost' => round(month_cost($u['id']), 2), 'cap_usd' => $u['cap_usd'] === null ? null : (float) $u['cap_usd'],
         'ai_ready' => ai_ready(), 'resume_changed' => !empty($u['_resume_changed']), 'targets' => targets_summary($u),
         'onboarded' => !empty($u['onboarded_at']), 'ext_seen' => !empty($u['ext_seen_at']),
+        'resumes' => array_map(fn($r) => ['id' => $r['id'], 'name' => $r['name'], 'text' => (string) $r['body'], 'version' => (int) $r['version'], 'is_main' => (int) $r['is_main']], resumes_of($u['id'])),
+        'max_resumes' => MAX_RESUMES, 'recheck' => recheck_plan($u), 'resumes_changed' => (int) ($u['_resumes_changed'] ?? 0),
     ]);
 }
 
@@ -39,6 +57,11 @@ if ($action === 'accept_risk') {
 } elseif ($action === 'stop_targets') {
     run_clear('tg', $user['id']);
     json_out(['ok' => true, 'runs' => runs_status($user)]);
+} elseif ($action === 'recheck') {
+    // Grades open jobs against the resumes as they are now. Pressed by the user, who has seen the count and the cost.
+    if (!ai_ready()) json_out(['error' => 'The AI key is not set on the server yet.'], 400);
+    if (over_cap($user)) json_out(['error' => 'Your monthly AI limit is used up. It resets on the 1st.'], 402);
+    queue_depth($user['id'], recheck_ids($user));
 } elseif ($action === 'save_targets') {
     save_targets($user, $b['targets'] ?? '');
     if (!empty($b['recheck'])) db()->prepare('UPDATE targets SET last_checked = NULL WHERE user_id = ?')->execute([$user['id']]);
@@ -164,21 +187,34 @@ if ($action === 'accept_risk') {
     foreach (['summary' => 1500, 'phone' => 40, 'email' => 120, 'linkedin' => 160] as $k => $max) {
         if (isset($b['profile'][$k]) && is_string($b['profile'][$k])) $profile[$k] = cut(trim($b['profile'][$k]), $max);
     }
-    $resume = isset($b['resume_text']) && is_string($b['resume_text']) ? cut($b['resume_text'], 20000) : (string) $user['resume_text'];
     $name = isset($b['name']) && is_string($b['name']) && trim($b['name']) !== '' ? cut(trim($b['name']), 120) : $user['name'];
-    $squash = fn($t) => preg_replace('/\s+/', ' ', trim((string) $t));
-    $resumeChanged = $squash($resume) !== $squash($user['resume_text']);
-    $rescore = $resumeChanged || json_encode($prefs) !== json_encode($user['prefs']);
+    $resumesChanged = 0;
+    if (is_array($b['resumes'] ?? null)) {
+        // Settings sends the whole list of resumes. The main one is also kept as the user's resume for the first pass, searches and profile.
+        try {
+            $r = save_resumes($user, $b['resumes']);
+        } catch (RuntimeException $e) {
+            json_out(['error' => $e->getMessage()], 400);
+        }
+        $resume = (string) user_by('id', $user['id'])['resume_text'];
+        $resumeChanged = $r['main_changed'];
+        $resumesChanged = $r['text_changed'] + $r['removed'];
+    } else {
+        $resume = isset($b['resume_text']) && is_string($b['resume_text']) ? cut($b['resume_text'], 20000) : (string) $user['resume_text'];
+        $resumeChanged = squash_text($resume) !== squash_text($user['resume_text']);
+        if ($resumeChanged) { sync_main_resume($user['id'], $resume); $resumesChanged = 1; }
+    }
+    $prefsChanged = json_encode($prefs) !== json_encode($user['prefs']);
     $pdo->prepare('UPDATE users SET name = ?, resume_text = ?, profile = ?, prefs = ? WHERE id = ?')
         ->execute([$name, $resume, json_encode($profile, JSON_UNESCAPED_UNICODE), json_encode($prefs, JSON_UNESCAPED_UNICODE), $user['id']]);
-    // Changed rules or resume: re-read open jobs the old rules did not hard-reject. Applied and skipped jobs are left alone.
-    if ($resumeChanged) {
-        reset_for_new_resume($user['id']);
-        $fresh = user_by('id', $user['id']);
-        me_out($fresh + ['_resume_changed' => true]);
-    }
-    if (!empty($b['rescore']) && $rescore) {
+    // A changed main resume drops drafts that quote the old one. Re-reading and re-grading cost money, so they wait for a button.
+    if ($resumeChanged) reset_for_new_resume($user['id']);
+    $fresh = user_by('id', $user['id']);
+    // New score bars apply to jobs already graded straight away, from their stored grades.
+    if ($prefs['min_match'] != $user['prefs']['min_match'] || $prefs['best_match'] != $user['prefs']['best_match']) depth_refresh_user($fresh);
+    if (!empty($b['rescore']) && ($resumeChanged || $prefsChanged)) {
         $pdo->prepare("UPDATE jobs2 SET ai_done = 0, ai_tries = 0 WHERE user_id = ? AND ai_done = 1 AND is_job = 1 AND status = 'new'")->execute([$user['id']]);
     }
+    me_out($fresh + ['_resume_changed' => $resumeChanged, '_resumes_changed' => $resumesChanged]);
 }
 me_out(user_by('id', $user['id']));

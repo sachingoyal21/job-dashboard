@@ -278,7 +278,7 @@ function reread_descriptions(array $user, int $n = 6): array
             continue;
         }
         $out[str_contains($text, JD_FULL) ? 'full' : (str_contains($text, JD_SEARCH) ? 'search' : 'none')]++;
-        db()->prepare('UPDATE jobs2 SET post_text = ?, ai_done = 0, fit_check = NULL, updated_at = ? WHERE id = ?')
+        db()->prepare('UPDATE jobs2 SET post_text = ?, ai_done = 0, fit_check = NULL, depth_state = NULL, depth_reqs = NULL, updated_at = ? WHERE id = ?')
             ->execute([cut($text . (str_contains($text, JD_FULL) ? '' : "\n[link checked]"), 12000), now(), $r['id']]);
     }
     $c = db()->prepare("SELECT COUNT(*) FROM jobs2 WHERE $cond");

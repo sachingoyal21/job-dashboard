@@ -6,7 +6,8 @@ const STATUSES = { new: 'New', to_apply: 'To apply', applied: 'Applied', followe
 const SOURCES = { feed: 'LinkedIn feed', search: 'LinkedIn search', web: 'Web search', careers: 'Company page', target: 'Target company', naukri: 'Naukri' };
 const OPEN = ['new', 'to_apply'];
 let hiddenOld = 0, maxAge = 5;
-let jobs = [], counts = {}, pending = 0, loadedAll = false, me = null, scoring = false;
+let jobs = [], counts = {}, pending = 0, depthPending = 0, resumes = [], loadedAll = false, me = null, scoring = false;
+const GRADES = { S: 'Shown', N: 'Named only', X: 'Nothing' };
 let tab = localStorage.getItem('tab2') || 'all';
 
 function el(tag, attrs = {}, ...kids) {
@@ -102,23 +103,71 @@ async function showText(j, pre) {
   try { pre.textContent = (await api('jobs.php?id=' + encodeURIComponent(j.id))).post_text || ''; pre.dataset.loaded = '1'; } catch (e) { pre.textContent = e.message; }
 }
 
-// A requirement-by-requirement check of your resume against this job's description.
-function fitBox(j) {
-  const box = el('div', { class: 'points' });
-  const fill = (fit) => {
+// The score a job is ranked by: its depth score once the depth check has run, the first-pass match score until then.
+const graded = (j) => j.depth_state === 1 && j.depth_score !== null;
+const scoreOf = (j) => (graded(j) ? j.depth_score : j.match_score);
+
+// Which resume to send. The best by depth score; others within 5 points are named too, because either would do.
+function applyWith(j) {
+  if (resumes.length < 2 || !graded(j)) return null;
+  const s = j.depth_scores || {};
+  const best = resumes.find((r) => r.id === j.apply_resume && s[r.id]);
+  if (!best) return null;
+  const close = resumes.filter((r) => r.id !== best.id && s[r.id] && s[best.id].d - s[r.id].d <= 5);
+  const text = close.length && close.length === resumes.length - 1 && resumes.length > 2 ? 'any of your resumes' : [best, ...close].map((r) => r.name).join(' or ');
+  return { best, close, text };
+}
+// True when a job's grades were made with an older version of a resume, or before a resume was added.
+const staleGrades = (j) => graded(j) && resumes.some((r) => !(j.depth_scores || {})[r.id] || j.depth_scores[r.id].v !== r.version);
+
+async function runDepth(j) {
+  j._depthBusy = true; render();
+  try {
+    const r = await api('draft.php', { id: j.id, type: 'fit' });
+    Object.assign(j, r.job);
+    j._depth = r.depth;
+    toast('Depth check done');
+  } catch (e) { toast(e.message); }
+  j._depthBusy = false; render();
+}
+
+// The depth check of one job: every requirement the job states, graded against each resume.
+function depthBox(j) {
+  const box = el('div', { class: 'depth' });
+  const fill = (d) => {
     box.textContent = '';
-    box.append(el('pre', {}, fit), el('div', { class: 'actions' },
-      el('button', { onclick: () => navigator.clipboard.writeText(fit).then(() => toast('Copied'), () => {}) }, 'Copy'),
-      el('button', { onclick: () => { j._fit = null; j.has_fit = 0; j._wantFit = true; render(); } }, 'Check again')));
+    const many = d.resumes.length > 1;
+    const sel = d.resumes.find((r) => r.id === j._depthSel) || d.resumes.find((r) => r.id === j.apply_resume) || d.resumes[0];
+    box.append(el('div', { class: 'dres' }, d.resumes.map((r) => el('button', { class: 'dre' + (r.id === sel.id ? ' on' : ''), onclick: () => { j._depthSel = r.id; render(); } },
+      el('b', {}, many ? r.name : 'Your resume'),
+      el('span', {}, `Depth ${r.depth ?? '–'}%` + (r.kw === null ? '' : ` · keywords ${r.kw}%`)),
+      many && r.id === j.apply_resume ? el('span', { class: 'pill best_fit' }, 'Best for this job') : null,
+      r.graded_version !== r.version ? el('span', { class: 'pill maybe_fit', title: 'This resume was changed after the check. Re-check to grade the new text.' }, 'older version graded') : null))));
+    const count = { S: 0, N: 0, X: 0 };
+    d.reqs.forEach((q, i) => { if (q.must) count[sel.grades[i][0]]++; });
+    box.append(el('div', { class: 'muted small' },
+      `Must-haves${many ? ' with ' + sel.name : ''}: ${count.S} shown, ${count.N} named only, ${count.X} nothing. Must-haves count double in the depth score.`
+      + (d.limited ? ' Limited description: this was graded on a short post or listing card, not a full job description.' : '')));
+    box.append(el('div', { class: 'tablebox' }, el('table', { class: 'dtable' },
+      el('tr', {}, el('th', {}, 'What the job asks'), d.resumes.map((r) => el('th', {}, many ? r.name : 'Your resume'))),
+      d.reqs.map((q, i) => el('tr', {},
+        el('td', {}, el('div', {}, q.r), el('div', { class: 'muted small' }, `${q.must ? 'Must-have' : 'Nice to have'} · ${q.cat}`),
+          sel.grades[i][1] ? el('div', { class: 'ev' }, (many ? sel.name + ': ' : '') + sel.grades[i][1]) : null),
+        d.resumes.map((r) => el('td', {}, el('span', { class: 'pill g' + r.grades[i][0], title: r.grades[i][1] || '' }, GRADES[r.grades[i][0]]))))))));
+    if (d.keywords.length) {
+      box.append(el('div', { class: 'small' }, el('b', {}, `Keywords${many ? ' in ' + sel.name : ''}: `),
+        sel.missing.length ? `${d.keywords.length - sel.missing.length} of ${d.keywords.length} found. Not found: ` : `all ${d.keywords.length} found.`,
+        sel.missing.length ? el('span', { class: 'muted' }, sel.missing.join(', ')) : null));
+    }
   };
-  if (j._fit) { fill(j._fit); return box; }
-  box.textContent = j.has_fit ? 'Loading…' : 'Checking your resume against each requirement of this job… about 20 seconds.';
+  if (j._depth) { fill(j._depth); return box; }
+  box.textContent = 'Loading the depth check…';
   (async () => {
     try {
-      let fit = j.has_fit ? (await api('jobs.php?id=' + encodeURIComponent(j.id))).fit_check || '' : '';
-      if (!fit) { fit = (await api('draft.php', { id: j.id, type: 'fit' })).fit; j.has_fit = 1; }
-      j._fit = fit;
-      fill(fit);
+      const d = (await api('jobs.php?id=' + encodeURIComponent(j.id))).depth;
+      if (!d) { box.textContent = 'The stored depth check could not be read. Run it again.'; return; }
+      j._depth = d;
+      fill(d);
     } catch (e) { box.textContent = e.message; }
   })();
   return box;
@@ -152,7 +201,10 @@ function detail(j) {
   const d = el('div', { class: 'detail' });
   if (scored) {
     if (j.summary) d.append(el('div', { class: 'summary' }, j.summary));
-    if (j.strengths.length || j.gaps.length) {
+    const aw = applyWith(j);
+    if (aw) d.append(el('div', {}, el('b', {}, 'Apply with: '), aw.text + '. ', el('span', { class: 'muted' }, resumes.filter((r) => j.depth_scores[r.id]).map((r) => `${r.name} ${j.depth_scores[r.id].d}%`).join(' · '))));
+    if (graded(j)) d.append(depthBox(j));
+    else if (j.strengths.length || j.gaps.length) {
       d.append(el('div', { class: 'fitgrid' },
         j.strengths.length ? el('div', {}, el('b', {}, 'Fits'), el('ul', {}, j.strengths.map((x) => el('li', {}, x)))) : null,
         j.gaps.length ? el('div', {}, el('b', {}, 'Gaps'), el('ul', {}, j.gaps.map((x) => el('li', {}, x)))) : null));
@@ -164,14 +216,23 @@ function detail(j) {
   const pre = el('pre', {});
   d.append(el('details', { class: 'full', ontoggle: (e) => { if (e.target.open) showText(j, pre); } }, el('summary', {}, 'Read the full post'), pre));
   const a = el('div', { class: 'actions' });
-  if (scored) a.append(el('button', { onclick: () => { j._wantFit = true; render(); } }, j.has_fit ? 'Show fit check' : 'Check my fit against the JD'), el('button', { onclick: () => { j._wantPoints = true; render(); } }, 'Tailor resume points'));
+  if (scored && j.tag !== 'not_job') {
+    const waiting = j.depth_state === 0 || j.depth_state === 2;
+    a.append(el('button', { disabled: j._depthBusy || waiting, title: 'Grades every requirement of this job against ' + (resumes.length > 1 ? 'each of your resumes' : 'your resume') + '. One AI call, a few cents.',
+      onclick: () => runDepth(j) }, j._depthBusy ? 'Checking… about 30 seconds' : waiting ? 'Depth check waiting' : graded(j) ? (staleGrades(j) ? 'Re-check with my current resumes' : 'Check again') : 'Run the depth check'),
+      el('button', { onclick: () => { j._wantPoints = true; render(); } }, 'Tailor resume points'));
+  }
   const jobLink = link(j.url, ['web', 'careers', 'target', 'naukri'].includes(j.source) ? 'Open job page' : 'Open post') || link(j.author_url, 'Poster profile');
   if (jobLink) a.append(jobLink);
   if (OPEN.includes(j.status)) a.append(el('button', { onclick: () => setStatus(j, 'applied') }, 'Mark applied'), el('button', { onclick: () => setStatus(j, 'skipped') }, 'Skip'));
   a.append(el('input', { class: 'notes', type: 'text', name: 'job-note', autocomplete: 'off', placeholder: 'Add a note', value: j.notes || '', 'aria-label': 'Notes',
     onchange: async (e) => { j.notes = e.target.value; await api('update.php', { id: j.id, notes: j.notes }); toast('Note saved'); } }));
   d.append(a);
-  if (j._wantFit || j._fit) d.append(fitBox(j));
+  if (!OPEN.includes(j.status) && j.status !== 'skipped' && resumes.length > 1) {
+    d.append(el('label', { class: 'sentwith muted small' }, 'Resume you sent: ',
+      el('select', { onchange: async (e) => { j.applied_resume = e.target.value || null; await api('update.php', { id: j.id, applied_resume: e.target.value }); toast('Saved'); } },
+        el('option', { value: '', selected: !j.applied_resume }, 'Not recorded'), resumes.map((r) => el('option', { value: r.id, selected: r.id === j.applied_resume }, r.name)))));
+  }
   if (j._wantPoints || j._points) d.append(pointsBox(j));
   return d;
 }
@@ -191,9 +252,14 @@ function row(j) {
   if (scored) sub.append(el('span', {}, expLabel(j)), el('span', { class: 'dot' }, j.location_text || 'Location not stated'));
   sub.append(el('span', { class: 'dot' }, SOURCES[j.source] || j.source));
   if (j.posted_ago && j.posted_ago !== 'unknown') sub.append(el('span', { class: 'dot' }, 'posted ' + j.posted_ago));
+  if (graded(j) && j.kw_score !== null) sub.append(el('span', { class: 'dot', title: 'Share of the job\'s key terms found anywhere in the resume' }, `keywords ${j.kw_score}%`));
+  const aw = scored ? applyWith(j) : null;
+  if (aw) sub.append(el('span', { class: 'pill with', title: 'The resume with the best depth score for this job' }, 'Apply with: ' + aw.text));
+  if (scored && (j.depth_state === 0 || j.depth_state === 2)) sub.append(el('span', { class: 'pill' }, 'depth check waiting'));
   if (!OPEN.includes(j.status)) sub.append(el('span', { class: 'pill' }, STATUSES[j.status]));
   const head = el('div', { class: 'row-head', onclick: () => { openId = open ? null : j.id; render(); } },
-    el('div', { class: 'score ' + (scored ? j.tag : '') }, scored && j.match_score !== null ? j.match_score + '%' : '…'),
+    el('div', { class: 'score ' + (scored ? j.tag : ''), title: !scored ? '' : graded(j) ? 'Depth score: how much of what the job asks your best resume shows' : 'First-pass match score. The depth check has not run on this job.' },
+      el('span', {}, scored && scoreOf(j) !== null ? scoreOf(j) + '%' : '…'), scored && scoreOf(j) !== null && j.tag !== 'not_job' ? el('small', {}, graded(j) ? 'depth' : 'first pass') : null),
     el('div', { class: 'row-main' },
       el('div', { class: 'row-title' }, scored ? (j.role || 'Role not stated') : (j.author || 'Post'), scored && j.company ? el('span', { class: 'muted' }, ' · ' + j.company) : null),
       sub),
@@ -216,7 +282,7 @@ function render() {
     nav.append(el('button', { class: id === tab ? 'on' : '', onclick: () => { tab = id; localStorage.setItem('tab2', id); render(); } }, label, el('span', { class: 'count' }, String(n))));
   }
   const rows = jobs.filter((j) => tabsOf(j).includes(tab) && passes(j)).sort((x, y) =>
-    (TAG_ORDER[x.tag] ?? 9) - (TAG_ORDER[y.tag] ?? 9) || (y.match_score || 0) - (x.match_score || 0) || String(y.captured_at).localeCompare(String(x.captured_at)));
+    (TAG_ORDER[x.tag] ?? 9) - (TAG_ORDER[y.tag] ?? 9) || (scoreOf(y) || 0) - (scoreOf(x) || 0) || String(y.captured_at).localeCompare(String(x.captured_at)));
   const list = $('list');
   list.textContent = '';
   if (!rows.length) {
@@ -227,31 +293,44 @@ function render() {
     list.append(el('div', { class: 'listbox' }, rows.slice(0, 200).map(row)));
   }
   const c = (t) => counts[t] || 0;
-  $('stats').textContent = `${c('best_fit')} best fit · ${c('close_fit')} close · ${c('maybe_fit')} maybe · ${c('not_fit')} not a fit` + (pending ? ` · AI is reading ${pending}` : '') + (hiddenOld ? ` · ${hiddenOld} older than ${maxAge} days hidden` : '');
+  $('stats').textContent = `${c('best_fit')} best fit · ${c('close_fit')} close · ${c('maybe_fit')} maybe · ${c('not_fit')} not a fit` + (pending ? ` · AI is reading ${pending}` : '') + (depthPending ? ` · depth check waiting on ${depthPending}` : '') + (hiddenOld ? ` · ${hiddenOld} older than ${maxAge} days hidden` : '');
   $('navJobs').textContent = String(c('best_fit') + c('close_fit') + c('maybe_fit'));
 }
 
 async function load() {
   const wantAll = ['not_fit', 'all'].includes($('fTag').value);
   const d = await api('jobs.php' + (wantAll ? '?all=1' : ''));
-  jobs = d.jobs; counts = d.counts; pending = d.pending; loadedAll = d.all; hiddenOld = d.hidden_old || 0; maxAge = d.max_age_days ?? 5;
+  keepOpen(d.jobs);
+  jobs = d.jobs; counts = d.counts; pending = d.pending; depthPending = d.depth_pending || 0; resumes = d.resumes || []; loadedAll = d.all; hiddenOld = d.hidden_old || 0; maxAge = d.max_age_days ?? 5;
   render();
-  if (pending && d.ai_ready && !d.over_cap) scoreLoop();
+  if ((pending || depthPending) && d.ai_ready && !d.over_cap) scoreLoop();
   if (d.over_cap) $('msg').textContent = 'Your monthly AI limit is used up. It resets on the 1st.';
 }
 
-// Scores waiting posts in the background while the dashboard is open.
+// A fresh list from the server replaces the rows; what is loaded or open in a row carries over.
+function keepOpen(fresh) {
+  const old = new Map(jobs.map((j) => [j.id, j]));
+  for (const j of fresh) {
+    const o = old.get(j.id);
+    if (!o) continue;
+    for (const k of ['_depthSel', '_points', '_wantPoints', '_depthBusy']) if (o[k] !== undefined) j[k] = o[k];
+    if (o._depth && o.depth_score === j.depth_score && JSON.stringify(o.depth_scores) === JSON.stringify(j.depth_scores)) j._depth = o._depth;
+  }
+}
+
+// Reads waiting posts, then runs the depth check on the jobs that came through, in the background while the dashboard is open.
 async function scoreLoop() {
   if (scoring) return;
   scoring = true;
   try {
-    for (let i = 0; i < 80 && pending; i++) {
+    for (let i = 0; i < 150 && (pending || depthPending); i++) {
       const r = await api('score.php', {});
       if (r.error) { $('msg').textContent = 'AI reading stopped: ' + r.error; break; }
       const d = await api('jobs.php' + (loadedAll ? '?all=1' : ''));
-      jobs = d.jobs; counts = d.counts; pending = d.pending; hiddenOld = d.hidden_old || 0;
+      keepOpen(d.jobs);
+      jobs = d.jobs; counts = d.counts; pending = d.pending; depthPending = d.depth_pending || 0; resumes = d.resumes || resumes; hiddenOld = d.hidden_old || 0;
       render();
-      if (!r.scored) break;
+      if (!r.scored && !r.graded) break;
     }
   } catch (e) { $('msg').textContent = 'AI reading stopped: ' + e.message; }
   scoring = false;
@@ -341,7 +420,6 @@ async function renderSettings() {
   const p = me.prefs, pr = me.profile || {};
   const f = {
     name: el('input', { type: 'text', value: me.name || '' }),
-    resume: el('textarea', { rows: 14, placeholder: 'Paste the full text of your resume here' }, me.resume_text || ''),
     summary: el('textarea', { rows: 4 }, pr.summary || ''),
     roles: el('textarea', { rows: 3, placeholder: 'One job title per line' }, (p.roles || []).join('\n')), rolesAdj: el('textarea', { rows: 3, placeholder: 'One job title per line' }, (p.roles_adjacent || []).join('\n')),
     phone: el('input', { type: 'text', value: pr.phone || '' }), email: el('input', { type: 'text', value: pr.email || '' }), linkedin: el('input', { type: 'text', value: pr.linkedin || '' }),
@@ -359,29 +437,11 @@ async function renderSettings() {
     feedMin: el('input', { type: 'number', min: 0, max: 30, value: p.feed_minutes }), searchMin: el('input', { type: 'number', min: 0, max: 30, value: p.search_minutes })
   };
   const msg = el('span', { class: 'muted' });
-  const collect = () => ({
-    name: f.name.value, resume_text: f.resume.value,
-    profile: { summary: f.summary.value, phone: f.phone.value, email: f.email.value, linkedin: f.linkedin.value },
-    prefs: { locations_preferred: f.pref.value, locations_ok: f.ok.value, country: f.country.value, remote_ok: f.remote.checked, reject_six_day: f.six.checked, web_search: f.web.checked,
-      exp_min: f.expMin.value, exp_max: f.expMax.value, min_match: f.minMatch.value, best_match: f.bestMatch.value, max_age_days_web: f.maxAgeWeb.value, searches: f.searches.value, watchlist: f.watch.value, feed_minutes: f.feedMin.value, search_minutes: f.searchMin.value,
-      max_age_days: f.maxAge.value, naukri_searches: f.nkSearches.value, naukri_pages: f.nkPages.value, naukri_experience: f.nkExp.value,
-      roles: f.roles.value.split(/\r?\n/), roles_adjacent: f.rolesAdj.value.split(/\r?\n/) }
-  });
-  const save = async (rescore) => {
-    msg.textContent = 'Saving…';
-    try {
-      me = await api('me.php', { action: 'save', rescore, ...collect() });
-      if (!me.resume_changed) { msg.textContent = rescore ? 'Saved. Open jobs will be re-read with the new settings.' : 'Saved.'; return; }
-      msg.textContent = 'New resume saved. Rebuilding your profile, LinkedIn searches and company watchlist from it… about a minute.';
-      const r = await api('me.php', { action: 'retarget' });
-      f.summary.value = r.summary || f.summary.value;
-      f.searches.value = (r.searches || []).join('\n');
-      f.watch.value = (r.watchlist || []).join('\n');
-      msg.textContent = 'Done. Profile, searches and watchlist now follow the new resume. Open jobs are being re-read and old drafts were cleared.';
-    } catch (e) { msg.textContent = e.message; }
-  };
-  const upload = el('input', { type: 'file', accept: '.pdf,.docx,.txt', hidden: true, onchange: async (e) => {
-    const file = e.target.files[0];
+
+  // Up to three resumes. Every job is graded against each of them; the main one also drives the first pass, the searches and the profile.
+  let rs = (me.resumes.length ? me.resumes : [{ id: null, name: 'Main resume', text: me.resume_text || '', version: 1, is_main: 1 }]).map((r) => ({ ...r }));
+  const resBox = el('div', { class: 'resumes' }), recheckBox = el('div', { class: 'recheck' });
+  const readFile = async (file, r, area) => {
     if (!file) return;
     if (file.size > 6000000) { msg.textContent = 'That file is larger than 6 MB.'; return; }
     msg.textContent = 'Reading ' + file.name + '…';
@@ -389,12 +449,61 @@ async function renderSettings() {
       const bytes = new Uint8Array(await file.arrayBuffer());
       let bin = '';
       for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
-      const r = await api('me.php', { action: 'extract_resume', filename: file.name, data: btoa(bin) });
-      f.resume.value = r.text;
-      msg.textContent = 'Resume text loaded from ' + file.name + '. Check it, then press Save to switch your matching and drafts to it.';
+      const out = await api('me.php', { action: 'extract_resume', filename: file.name, data: btoa(bin) });
+      r.text = out.text; area.value = out.text;
+      msg.textContent = 'Resume text loaded from ' + file.name + '. Check it, then press Save.';
     } catch (err) { msg.textContent = err.message; }
-    e.target.value = '';
-  } });
+  };
+  const drawResumes = () => {
+    resBox.textContent = '';
+    rs.forEach((r, i) => {
+      const area = el('textarea', { rows: 9, placeholder: 'Paste the full text of this resume', oninput: (e) => { r.text = e.target.value; } }, r.text || '');
+      const file = el('input', { type: 'file', accept: '.pdf,.docx,.txt', hidden: true, onchange: async (e) => { await readFile(e.target.files[0], r, area); e.target.value = ''; } });
+      resBox.append(el('div', { class: 'resume' },
+        el('div', { class: 'resume-top' },
+          el('input', { type: 'text', value: r.name || '', placeholder: 'Name, for example Fintech PM', 'aria-label': 'Resume name', maxlength: 60, oninput: (e) => { r.name = e.target.value; } }),
+          el('label', { class: 'check' }, el('input', { type: 'radio', name: 'main-resume', checked: !!r.is_main, onchange: () => { rs.forEach((x) => { x.is_main = x === r ? 1 : 0; }); } }), ' Main'),
+          file, el('button', { onclick: () => file.click() }, 'Upload'),
+          rs.length > 1 ? el('button', { onclick: () => { if (!confirm(`Remove "${r.name || 'this resume'}"? Its grades are removed too. This takes effect when you press Save.`)) return; rs.splice(i, 1); if (!rs.some((x) => x.is_main)) rs[0].is_main = 1; drawResumes(); } }, 'Remove') : null),
+        area,
+        r.id ? el('small', { class: 'muted' }, `Version ${r.version}. Changing the text makes a new version, so scores before and after can be compared.`) : null));
+    });
+    if (rs.length < (me.max_resumes || 3)) resBox.append(el('button', { onclick: () => { rs.push({ id: null, name: '', text: '', version: 1, is_main: 0 }); drawResumes(); } }, 'Add another resume'));
+  };
+  const drawRecheck = () => {
+    const k = me.recheck || { jobs: 0, cost: 0, waiting: 0 };
+    recheckBox.textContent = '';
+    if (k.waiting) recheckBox.append(el('p', {}, `${k.waiting} job${k.waiting === 1 ? ' is' : 's are'} waiting for the depth check. It runs while the Jobs page is open.`));
+    if (!k.jobs) { if (!k.waiting) recheckBox.append(el('p', { class: 'muted' }, 'Every open job is graded against your resumes as they are now.')); return; }
+    recheckBox.append(el('p', {}, `${k.jobs} open job${k.jobs === 1 ? ' has' : 's have'} no depth check yet, or one made with an older version of your resumes.`),
+      el('button', { class: 'dark', onclick: async () => {
+        const mins = Math.max(1, Math.round(k.jobs / 6));
+        if (!confirm(`Grade ${k.jobs} open job${k.jobs === 1 ? '' : 's'} against your saved resumes now?\n\nThis costs about $${k.cost.toFixed(2)} in AI usage and takes about ${mins} minute${mins === 1 ? '' : 's'}. It runs while the Jobs page is open. Unsaved changes on this page are not included.`)) return;
+        try { me = await api('me.php', { action: 'recheck' }); location.hash = '#jobs'; toast('Depth check started'); } catch (e) { msg.textContent = e.message; }
+      } }, `Re-check open jobs (about $${k.cost.toFixed(2)})`));
+  };
+  drawResumes(); drawRecheck();
+  const collect = () => ({
+    name: f.name.value, resumes: rs.map((r) => ({ id: r.id, name: r.name, text: r.text, is_main: r.is_main })),
+    profile: { summary: f.summary.value, phone: f.phone.value, email: f.email.value, linkedin: f.linkedin.value },
+    prefs: { locations_preferred: f.pref.value, locations_ok: f.ok.value, country: f.country.value, remote_ok: f.remote.checked, reject_six_day: f.six.checked, web_search: f.web.checked,
+      exp_min: f.expMin.value, exp_max: f.expMax.value, min_match: f.minMatch.value, best_match: f.bestMatch.value, max_age_days_web: f.maxAgeWeb.value, searches: f.searches.value, watchlist: f.watch.value, feed_minutes: f.feedMin.value, search_minutes: f.searchMin.value,
+      max_age_days: f.maxAge.value, naukri_searches: f.nkSearches.value, naukri_pages: f.nkPages.value, naukri_experience: f.nkExp.value,
+      roles: f.roles.value.split(/\r?\n/), roles_adjacent: f.rolesAdj.value.split(/\r?\n/) }
+  });
+  const save = async (rescore) => {
+    const k = me.recheck || {};
+    if (rescore && k.reread_jobs && !confirm(`Re-read ${k.reread_jobs} jobs you have not acted on?\n\nThis only happens if your rules or main resume changed. The first pass costs about $${(k.reread_jobs * k.reread_each).toFixed(2)} in AI usage; jobs it lets through that have no depth check yet are then graded too, at about $${(k.each || 0.03).toFixed(2)} each. For a changed resume alone, "Re-check open jobs" is cheaper.`)) return;
+    msg.textContent = 'Saving…';
+    try {
+      me = await api('me.php', { action: 'save', rescore, ...collect() });
+      rs = me.resumes.map((r) => ({ ...r }));
+      drawResumes(); drawRecheck();
+      msg.textContent = (rescore ? 'Saved. Open jobs will be re-read with the new settings.' : 'Saved.')
+        + (me.resumes_changed ? ' Your resumes changed. Nothing was re-graded: press "Re-check open jobs" when you want the new text graded.' : '')
+        + (me.resume_changed ? ' Drafts written from the old main resume were cleared.' : '');
+    } catch (e) { msg.textContent = e.message; }
+  };
   const suggest = async () => {
     msg.textContent = 'Looking for companies that hire for your profile in your locations and checking their careers pages… about a minute.';
     try {
@@ -437,16 +546,17 @@ async function renderSettings() {
   root.append(pageHead('Settings', 'Your resume, matching rules and where jobs come from.'), el('div', { class: 'settings-wrap' },
     el('div', { class: 'subnav' }, sections.map(([id, label]) => el('a', { href: '#settings', onclick: (e) => { e.preventDefault(); document.getElementById(id).scrollIntoView({ behavior: 'smooth' }); } }, label))),
     el('div', { class: 'settings' },
-    el('div', { class: 'panel', id: 'p-resume' }, el('h2', {}, 'Your resume'),
-      el('p', {}, 'Jobs are matched against this text, and drafts use only facts from it. Upload a PDF, Word or text file, or paste the text. Saving a changed resume rebuilds your profile, searches and watchlist, re-reads open jobs and clears old drafts.'),
+    el('div', { class: 'panel', id: 'p-resume' }, el('h2', {}, 'Your resumes'),
+      el('p', {}, `Keep up to ${me.max_resumes || 3} versions of your resume. Every job is graded against each one, requirement by requirement, and the job list tells you which to apply with. Drafts use only facts from the recommended resume. The main resume also drives the first read of each post, your searches and your profile. Upload a PDF, Word or text file, or paste the text.`),
       field('Name', f.name),
-      el('div', { class: 'actions', style: 'margin-bottom:14px' }, upload, el('button', { class: 'dark', onclick: () => upload.click() }, 'Upload resume'), el('button', { onclick: build }, 'Rebuild profile summary')),
-      field('Resume', f.resume),
-      field('Profile summary', f.summary, 'Written by the AI from your resume. Edit freely.'),
+      resBox,
+      el('div', { class: 'recheckwrap' }, el('b', {}, 'Depth check on open jobs'), el('p', { class: 'muted small' }, 'Saving a changed resume does not re-grade anything by itself, because grading costs AI usage. You start it here and see the cost first.'), recheckBox),
+      field('Profile summary', f.summary, 'Written by the AI from your main resume. Edit freely.'),
+      el('div', { class: 'actions', style: 'margin:-6px 0 14px' }, el('button', { onclick: build }, 'Rebuild profile summary from the main resume')),
       el('div', { class: 'two' }, field('Roles you are looking for', f.roles, 'Job titles the web search, company check and matching aim at. Leave empty to let the AI work them out from your resume.'),
         field('Other roles you are open to', f.rolesAdj, 'Differently titled jobs your experience fits.')),
       el('div', { class: 'three' }, field('Phone', f.phone), field('Email', f.email), field('LinkedIn', f.linkedin))),
-    el('div', { class: 'panel', id: 'p-rules' }, el('h2', {}, 'Matching rules'), el('p', {}, 'Jobs that break these rules are rejected whatever their match score.'),
+    el('div', { class: 'panel', id: 'p-rules' }, el('h2', {}, 'Matching rules'), el('p', {}, 'Jobs that break these rules are rejected whatever their score. The two score bars below apply to the depth score once a job has had its depth check, and to the first-pass match score until then.'),
       el('div', { class: 'three' }, field('Preferred locations', f.pref, 'Comma separated. Can reach Best fit.'), field('Also acceptable', f.ok, 'Capped at Close fit.'), field('Country', f.country)),
       el('label', { class: 'check' }, f.remote, ' Remote jobs are fine'),
       el('label', { class: 'check' }, f.six, ' Reject 6-day work weeks'),
@@ -654,7 +764,53 @@ function hbar(label, n, max, text, soft) {
   return el('div', { class: 'hb' }, el('span', {}, label), el('div', { class: 'track' }, el('i', { class: soft ? 'soft' : '', style: `width:${max ? Math.max(n ? 2 : 0, Math.round((n / max) * 100)) : 0}%` })), el('span', { class: 'val' }, text ?? String(n)));
 }
 const pct = (a, b) => (b ? Math.round((a / b) * 100) + '%' : '–');
-const KINDS = { score: 'Matching jobs', draft: 'Writing drafts', lookup: 'Company lookups', websearch: 'Target company check', jobsearch: 'Web search for openings', watchlist: 'Company suggestions', tailor: 'Resume points', extract: 'Reading resumes', profile: 'Building profiles', targets: 'Building company lists' };
+const KINDS = { depth: 'Depth checks', score: 'Reading and first-pass matching', draft: 'Writing drafts', lookup: 'Company lookups', websearch: 'Target company check', jobsearch: 'Web search for openings', watchlist: 'Company suggestions', tailor: 'Resume points', extract: 'Reading resumes', profile: 'Building profiles', targets: 'Building company lists' };
+
+// What the depth checks say about each resume: where it wins, and what it only names or lacks.
+let gapResume = null;
+function depthCards(d) {
+  const dp = d.depth, many = dp.resumes.length > 1;
+  const wrap = el('div', {});
+  const card = (title, sub, ...kids) => el('div', { class: 'card', style: 'margin-bottom:16px' }, el('h2', {}, title), el('p', {}, sub), ...kids);
+  if (!dp.graded) {
+    wrap.append(card('Resume depth', 'How much of what jobs ask your resume shows, names only, or lacks.',
+      el('span', { class: 'muted' }, dp.waiting ? `The depth check is waiting on ${dp.waiting} jobs. It runs while the Jobs page is open.`
+        : dp.recheck ? `No job has had a depth check yet. ${dp.recheck} open jobs can be graded: start it from Settings, under your resumes.` : 'No job has had a depth check yet. New jobs are graded as they are collected.')));
+    return wrap;
+  }
+  const withJobs = dp.resumes.filter((r) => r.jobs);
+  const maxBest = Math.max(1, ...withJobs.map((r) => r.best_for));
+  wrap.append(card(many ? 'Which resume wins' : 'Resume depth', `Across ${dp.graded} graded jobs. Depth is how much of what a job asks the resume shows; keywords is how many of the job's key terms appear in it.`
+    + (many && dp.either ? ` On ${dp.either} of them the top two resumes are within 5 points, so either would do.` : ''),
+    el('div', { class: 'tablebox' }, el('table', {}, el('tr', {}, ['Resume', many ? 'Best for' : null, 'Average depth', 'Average keywords', 'Since the last change'].filter(Boolean).map((h) => el('th', {}, h))),
+      withJobs.map((r) => el('tr', {},
+        el('td', { class: 'name' }, r.name, el('small', {}, `version ${r.version} · ${r.jobs} jobs graded`)),
+        many ? el('td', { style: 'min-width:150px' }, hbar('', r.best_for, maxBest, `${r.best_for} jobs`)) : null,
+        el('td', {}, r.avg_depth === null ? '–' : r.avg_depth + '%'), el('td', {}, r.avg_kw === null ? '–' : r.avg_kw + '%'),
+        el('td', {}, r.change ? `${r.change.before}% → ${r.change.after}% on the same ${r.change.jobs} jobs (version ${r.change.from} to ${r.change.to})` : el('span', { class: 'muted' }, 'No earlier version graded on the same jobs')))))),
+    dp.waiting ? el('p', { class: 'muted small', style: 'margin-top:10px' }, `${dp.waiting} more jobs are waiting for the depth check.`) : null));
+
+  const cur = withJobs.find((r) => r.id === gapResume) || [...withJobs].sort((a, b) => b.best_for - a.best_for)[0];
+  const list = (items, empty) => {
+    const max = Math.max(1, ...items.map((g) => g.jobs));
+    return items.length ? items.map((g) => hbar(g.cat, g.jobs, max, `${g.jobs} job${g.jobs === 1 ? '' : 's'}` + (g.must ? ` · ${g.must} must-have` : ''))) : el('span', { class: 'muted' }, empty);
+  };
+  const body = el('div', { class: 'grid2', style: 'margin-bottom:0' });
+  const draw = () => {
+    body.textContent = '';
+    body.append(
+      el('div', {}, el('b', {}, 'Named only'), el('p', { class: 'muted small', style: 'margin-bottom:8px' }, 'The resume mentions it but no line shows you doing it. If you have done it, write a bullet that says what you did and what came of it.'),
+        list(cur.named, 'Nothing is only named.')),
+      el('div', {}, el('b', {}, 'Nothing in the resume'), el('p', { class: 'muted small', style: 'margin-bottom:8px' }, 'The resume neither shows nor names it. Add it if you have it; otherwise it is experience to gain, or a kind of job to skip.'),
+        list(cur.nothing, 'Nothing is missing outright.')));
+  };
+  draw();
+  wrap.append(card('Gaps to fix', 'What graded jobs ask for that the resume does not show, by number of jobs. Each job counts once per category.',
+    many ? el('div', { class: 'actions', style: 'margin-bottom:12px' }, el('span', { class: 'muted small' }, 'Resume'),
+      el('select', { 'aria-label': 'Resume', onchange: (e) => { gapResume = e.target.value; renderInsights(); } }, withJobs.map((r) => el('option', { value: r.id, selected: r.id === cur.id }, r.name)))) : null,
+    body));
+  return wrap;
+}
 
 async function renderInsights() {
   const root = $('v-insights');
@@ -675,8 +831,12 @@ async function renderInsights() {
   if (rej.length && rejTotal) todo.push(`Most real jobs are rejected for: ${rej[0][0].toLowerCase()} (${pct(rej[0][1], rejTotal)} of rejections).`);
   const src = Object.entries(d.by_source).filter(([k, v]) => v.jobs >= 10 && ['feed', 'search', 'naukri'].includes(k)).sort((a, b) => b[1].fit / b[1].jobs - a[1].fit / a[1].jobs);
   if (src.length > 1) todo.push(`Of the sources you collect yourself, ${SOURCES[src[0][0]] || src[0][0]} gives the best share of fit jobs (${pct(src[0][1].fit, src[0][1].jobs)}); ${SOURCES[src[src.length - 1][0]] || src[src.length - 1][0]} the lowest (${pct(src[src.length - 1][1].fit, src[src.length - 1][1].jobs)}).`);
-  const gaps = Object.entries(d.gaps);
-  if (gaps.length && gaps[0][1] >= 5) todo.push(`The skill or domain named most often as a gap in your fit jobs: ${gaps.slice(0, 3).map(([w]) => w).join(', ')}.`);
+  const dp = d.depth, dres = dp.resumes.filter((r) => r.jobs), many = dp.resumes.length > 1;
+  if (dp.recheck) todo.push(`${dp.recheck} open job${dp.recheck === 1 ? ' has' : 's have'} no depth check against your current resumes. Start it from Settings, under your resumes.`);
+  const lead = [...dres].sort((a, b) => b.best_for - a.best_for)[0];
+  if (lead && many) todo.push(`${lead.name} is the best resume for ${lead.best_for} of ${dp.graded} graded jobs.`);
+  const fix = dres.map((r) => [r, r.named[0]]).filter(([, g]) => g && g.jobs >= 3).sort((a, b) => b[1].jobs - a[1].jobs)[0];
+  if (fix) todo.push(`Quickest resume fix: "${fix[1].cat}" is asked for in ${fix[1].jobs} graded jobs and ${many ? fix[0].name : 'your resume'} only names it. A bullet that shows it would lift those scores.`);
   if (d.cap_usd !== null && d.month_cost > d.cap_usd * 0.8) todo.push(`AI spend is at $${d.month_cost.toFixed(2)} of your $${d.cap_usd.toFixed(0)} monthly cap.`);
 
   const dayKeys = Object.keys(d.days), dayMax = Math.max(1, ...dayKeys.map((k) => d.days[k].collected));
@@ -696,6 +856,7 @@ async function renderInsights() {
       el('div', { class: 'stat' }, el('b', {}, '$' + d.month_cost.toFixed(2)), el('span', {}, 'AI spend this month' + (d.cost_per_fit !== null ? ` · $${d.cost_per_fit.toFixed(2)} per fit job` : '')))),
     el('div', { class: 'card', style: 'margin-bottom:16px' }, el('h2', {}, 'Worth knowing now'), el('p', {}, 'Worked out from the numbers on this page.'),
       todo.length ? el('ul', { class: 'todo' }, todo.map((t) => el('li', {}, t))) : el('span', { class: 'muted' }, 'Nothing needs attention yet. Collect some jobs first.')),
+    depthCards(d),
     el('div', { class: 'grid2' },
       card('From collected to applied', 'How many posts survive each step.',
         hbar('Posts collected', f.collected, f.collected),
@@ -717,9 +878,12 @@ async function renderInsights() {
         d.last_web.log.items.map((i) => el('tr', {}, el('td', { class: 'name' }, i.title || '(no title)'), el('td', {}, i.company), el('td', {}, i.posted), el('td', {}, WEB_RESULT[i.result] || i.result))))) : el('span', { class: 'muted' }, 'The search reported no openings.'))] : []),
     el('div', { class: 'grid2' },
       card('Why jobs are rejected', 'Counts of posts the rules turned down.', Object.entries(d.reject).sort((a, b) => b[1] - a[1]).map(([k, v]) => hbar(k, v, rejMax, String(v), k === 'Not a job opening'))),
-      card('Gaps that keep coming up', 'Skills and domains your open fit jobs ask for that the AI could not find in your resume, by number of jobs.',
-        gaps.length ? el('div', { class: 'chips' }, gaps.map(([w, n]) => el('span', { class: 'chip' }, `${w} · ${n}`))) : el('span', { class: 'muted' }, 'Not enough fit jobs yet.'),
-        d.median_score !== null ? el('p', { class: 'muted small', style: 'margin-top:12px' }, `Median match score of your fit jobs: ${d.median_score}%.`) : null)),
+      card('Applications by resume', 'What happened to the applications sent with each resume. Set the resume on a job after you apply if it differs from the recommended one.',
+        el('div', { class: 'tablebox' }, el('table', {}, el('tr', {}, ['Resume', 'Sent', 'Interview', 'Offer', 'Rejected', 'No reply yet'].map((h) => el('th', {}, h))),
+          [...dp.resumes.filter((r) => r.applied).map((r) => [r.name, r.applied]), ...(dp.applied_other.sent ? [['Not recorded', dp.applied_other]] : [])]
+            .map(([n, a]) => el('tr', {}, el('td', { class: 'name' }, n), el('td', {}, String(a.sent)), el('td', {}, String(a.interview)), el('td', {}, String(a.offer)), el('td', {}, String(a.rejected)), el('td', {}, String(a.waiting)))))),
+        !dp.resumes.some((r) => r.applied) && !dp.applied_other.sent ? el('p', { class: 'muted small', style: 'margin-top:10px' }, 'No applications marked yet.') : null,
+        d.median_score !== null ? el('p', { class: 'muted small', style: 'margin-top:12px' }, `Median score of your fit jobs: ${d.median_score}%.`) : null)),
     el('div', { class: 'grid2' },
       card('Open fit jobs', `What is on your list right now. ${d.hidden_old} past the age limit (${d.max_age_days} days, ${d.max_age_days_web} for company pages) are hidden.`,
         hbar('Best fit', d.open.best_fit, Math.max(1, openFit)), hbar('Close fit', d.open.close_fit, Math.max(1, openFit)), hbar('Maybe fit', d.open.maybe_fit, Math.max(1, openFit)),
@@ -757,7 +921,7 @@ async function renderAdmin() {
       el('div', { class: 'actions' }, uName, fName, el('span', { class: 'muted' }, 'Cap $'), cap, el('button', { class: 'dark', onclick: () => act({ action: 'invite', username: uName.value, name: fName.value, cap_usd: cap.value }) }, 'Create invite link')),
       msg),
     el('div', { class: 'panel' }, el('h2', {}, 'AI usage this month'), el('p', {}, 'Model: ' + d.model),
-      el('div', { class: 'tablebox' }, el('table', {}, el('tr', {}, ['Task', 'Calls', 'Cost'].map((h) => el('th', {}, h))), d.usage_by_kind.map((k) => el('tr', {}, el('td', {}, { score: 'Matching jobs', draft: 'Writing drafts', lookup: 'Company lookups', websearch: 'Web job search', watchlist: 'Company suggestions', tailor: 'Resume points', extract: 'Reading resumes', profile: 'Building profiles', targets: 'Building company lists', jobsearch: 'Web search for openings' }[k.kind] || k.kind), el('td', {}, String(k.calls)), el('td', {}, '$' + k.cost.toFixed(2)))))),
+      el('div', { class: 'tablebox' }, el('table', {}, el('tr', {}, ['Task', 'Calls', 'Cost'].map((h) => el('th', {}, h))), d.usage_by_kind.map((k) => el('tr', {}, el('td', {}, { depth: 'Depth checks', score: 'Matching jobs', draft: 'Writing drafts', lookup: 'Company lookups', websearch: 'Web job search', watchlist: 'Company suggestions', tailor: 'Resume points', extract: 'Reading resumes', profile: 'Building profiles', targets: 'Building company lists', jobsearch: 'Web search for openings' }[k.kind] || k.kind), el('td', {}, String(k.calls)), el('td', {}, '$' + k.cost.toFixed(2)))))),
       d.last_ai_error ? el('p', { class: 'err', style: 'margin-top:10px' }, 'Last AI error: ' + d.last_ai_error) : null));
 }
 

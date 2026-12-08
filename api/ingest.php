@@ -21,7 +21,7 @@ $find = $pdo->prepare('SELECT post_text FROM jobs2 WHERE id = ?');
 $same = $pdo->prepare('SELECT id, post_text FROM jobs2 WHERE user_id = ? AND fp = ? AND dup_of IS NULL AND id <> ? LIMIT 1');
 $ins = $pdo->prepare('INSERT INTO jobs2 (id, user_id, post_id, url, author, headline, author_url, posted_ago, post_text, card_text,
     emails, phones, links, job_links, source, job_score, captured_at, updated_at, fp) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
-$upd = $pdo->prepare('UPDATE jobs2 SET post_text = ?, emails = ?, phones = ?, links = ?, job_links = ?, ai_done = 0, ai_tries = 0, updated_at = ? WHERE id = ?');
+$upd = $pdo->prepare('UPDATE jobs2 SET post_text = ?, emails = ?, phones = ?, links = ?, job_links = ?, ai_done = 0, ai_tries = 0, depth_state = NULL, depth_reqs = NULL, updated_at = ? WHERE id = ?');
 $added = 0;
 $updated = 0;
 $dupes = 0;
