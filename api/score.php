@@ -14,6 +14,7 @@ if (!empty(body()['retry'])) {
 }
 if (over_cap($user)) json_out(['scored' => 0, 'graded' => 0, 'remaining' => pending_count($user['id']), 'depth_remaining' => depth_count($user['id']), 'error' => 'Your monthly AI limit is used up. It resets on the 1st.']);
 @set_time_limit(240);
+ignore_user_abort(true); // AI calls already under way are paid for: save their results even if the page is closed
 session_write_close();
 // First pass on new posts; once none are waiting, the depth check on the jobs that came through it.
 $r = score_pending($user['id'], 15);

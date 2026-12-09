@@ -62,7 +62,7 @@ $setup = $me && (empty($me['onboarded_at']) || isset($_GET['setup']));
 </header>
 <main id="setup" data-rerun="<?= empty($me['onboarded_at']) ? '0' : '1' ?>"><p class="muted">Loading…</p></main>
 <div id="toast" role="status"></div>
-<script src="assets/app.js?v=17"></script>
+<script src="assets/app.js?v=18"></script>
 <script src="assets/onboard.js?v=1"></script>
 </body>
 <?php else: ?>
@@ -147,7 +147,7 @@ $setup = $me && (empty($me['onboarded_at']) || isset($_GET['setup']));
   </div>
 </dialog>
 <div id="toast" role="status"></div>
-<script src="assets/app.js?v=17"></script>
+<script src="assets/app.js?v=18"></script>
 </body>
 <?php endif; ?>
 </html>

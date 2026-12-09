@@ -173,11 +173,12 @@ function depth_system(array $resumes): array
         . "The candidate uses your grades to decide which resume to send and which lines to rewrite, so be strict and exact: a generous grade hides a gap they could have fixed.\n\n"
         . "STEP 1. List the requirements the job states: 6 to 12 of them, the most important first, each in the job's own words in at most 14 words. "
         . "When the job states a level (years, seniority), make it one requirement. For a short post list only what is written, even if that is fewer than 6. "
-        . "Never add requirements the text does not state.\nFor each requirement give:\n"
+        . "Never add requirements the text does not state. Leave out conditions that are not about what the candidate can do: "
+        . "location, relocation, travel, working days or shifts, notice period, pay.\nFor each requirement give:\n"
         . "- must: true when the job presents it as required or it is the core of the work (the title, the main responsibilities, \"must have\", minimum years); false when it is preferred, a plus or good to have.\n"
         . "- type: \"skill\" (a tool, technique or hard skill), \"method\" (a way of working or a process), \"domain\" (an industry, product area or kind of customer), "
         . "\"level\" (years, seniority, size of team or scope), \"education\" (a degree or certificate) or \"other\".\n"
-        . "- cat: the category it is counted under across jobs. Use a label from the CATEGORY LIST in the message when one fits. Only when none fits write a new one: "
+        . "- cat: the category it is counted under across jobs. Use a label from the CATEGORY LIST in the message when one fits. When none fits, do not force the nearest one; write a new label: "
         . "1 to 3 words, lower case, the generic name of the capability, not the job's phrasing.\n\n"
         . "STEP 2. Grade every requirement against " . ($n > 1 ? 'every resume, each resume on its own text only' : 'the resume') . ":\n"
         . "- \"S\" (shown): a line under a job, a project or an education entry describes the candidate doing this, in the same or a clearly equivalent setting. "
@@ -329,8 +330,8 @@ function save_depth(array $job, array $user, array $resumes, array $p, ?array $g
 {
     $graded ??= $resumes;
     $pdo = db();
-    $pdo->prepare('UPDATE jobs2 SET depth_reqs = ? WHERE id = ?')->execute([
-        json_encode(['limited' => $p['limited'], 'reqs' => $p['reqs'], 'keywords' => $p['keywords']], JSON_UNESCAPED_UNICODE), $job['id']]);
+    $job['depth_reqs'] = json_encode(['limited' => $p['limited'], 'reqs' => $p['reqs'], 'keywords' => $p['keywords']], JSON_UNESCAPED_UNICODE);
+    $pdo->prepare('UPDATE jobs2 SET depth_reqs = ? WHERE id = ?')->execute([$job['depth_reqs'], $job['id']]);
     foreach ($graded as $k => $r) {
         $id = sha1($job['id'] . '|' . $r['id'] . '|' . $r['version']);
         $missing = array_values(array_diff($p['keywords'], $p['has'][$k]));
@@ -391,6 +392,11 @@ function depth_summarise(array $job, array $user, array $resumes): void
         ->execute([$top['d'], $top['k'], json_encode($scores), $best[0], now(), $job['id']]);
     if (job_hard_reject($job, $user['prefs']) || job_other_role($job, $user['prefs'])) return;
     [$tag, $reasons] = tag_job(job_facts($job) + ['match_score' => $top['d'], 'score_label' => 'depth'], $user['prefs']);
+    // A listing card or short post states few requirements, and those are easy to meet: a high score there says less. It cannot be a best fit.
+    if (!empty(json_decode((string) ($job['depth_reqs'] ?? ''), true)['limited']) && $tag !== 'not_fit') {
+        if ($tag === 'best_fit') $tag = 'close_fit';
+        $reasons[] = '? limited description: graded on a short post or listing card';
+    }
     $pdo->prepare('UPDATE jobs2 SET tag = ?, reasons = ?, updated_at = ? WHERE id = ?')->execute([$tag, json_encode($reasons, JSON_UNESCAPED_UNICODE), now(), $job['id']]);
 }
 
@@ -419,7 +425,12 @@ function depth_calls(array $system, array $jobs, array $cats): array
     $handles = [];
     foreach ($jobs as $job) {
         $fixed = json_decode((string) ($job['depth_reqs'] ?? ''), true);
-        $handles[$job['id']] = ai_handle(ai_payload($system, depth_user_msg($job, $cats, is_array($fixed) ? $fixed : null), 5000, null, model_for('depth')));
+        $payload = ai_payload($system, depth_user_msg($job, $cats, is_array($fixed) ? $fixed : null), 8000, null, model_for('depth'));
+        // The model thinks before answering by default, and that thinking is billed as output: on real jobs it tripled the cost of a check
+        // (measured 9 Dec 2026: about 6 cents a job at the default, about 2 at "medium", with the same findings). config.php can set 'depth_effort'.
+        $effort = (string) (cfg()['depth_effort'] ?? 'medium');
+        if ($effort !== '') $payload['output_config'] = ['effort' => $effort];
+        $handles[$job['id']] = ai_handle($payload);
         curl_multi_add_handle($mh, $handles[$job['id']]);
     }
     do {

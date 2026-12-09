@@ -256,6 +256,7 @@ function row(j) {
   const aw = scored ? applyWith(j) : null;
   if (aw) sub.append(el('span', { class: 'pill with', title: 'The resume with the best depth score for this job' }, 'Apply with: ' + aw.text));
   if (scored && (j.depth_state === 0 || j.depth_state === 2)) sub.append(el('span', { class: 'pill' }, 'depth check waiting'));
+  if (graded(j) && j.depth_limited) sub.append(el('span', { class: 'pill', title: 'Graded on a short post or listing card, not a full job description. A high score here says less, so it is never ranked best fit.' }, 'limited description'));
   if (!OPEN.includes(j.status)) sub.append(el('span', { class: 'pill' }, STATUSES[j.status]));
   const head = el('div', { class: 'row-head', onclick: () => { openId = open ? null : j.id; render(); } },
     el('div', { class: 'score ' + (scored ? j.tag : ''), title: !scored ? '' : graded(j) ? 'Depth score: how much of what the job asks your best resume shows' : 'First-pass match score. The depth check has not run on this job.' },
